@@ -62,13 +62,13 @@ GMPE_CONFIG = {
         },
         
         "processing": {
-            "batch_size": 1000,      # Events to process at once
-            "progress_interval": 1000  # How often to log progress
+            "batch_size": 2000,      # Events to process at once
+            "progress_interval": 2000  # How often to log progress
         },
         
         "filtering": {
             "min_magnitude": 5.0,    # Minimum magnitude to consider
-            "max_distance_km": 300,  # Maximum source-site distance
+            "max_distance_km": 400,  # Maximum source-site distance
             "min_depth_km": 0,       # Minimum depth
             "max_depth_km": 50       # Maximum depth
         }
@@ -77,7 +77,8 @@ GMPE_CONFIG = {
     # Default site parameters (can be overridden by region configs)
     "site_defaults": {
         "vs30": 760.0,              # Default Vs30 (m/s)
-        "z1p0": 100.0,              # Default Z1.0 (m)
+        "z1p0": 400.0,              # Default Z1.0 (m)
+        "z2p5": 3000.0,             # Default z2_5 (m)
         "default_period": 0.01,     # Default period (PGA)
         "include_scatter": True,   # Whether to include aleatory variability
         "scatter_std_dev": 0.3      # Standard deviation for scatter
@@ -184,14 +185,14 @@ GMPE_CONFIG = {
     
     "output_settings": {
         "full_output": False,
-        "min_ground_motion": 0.01,
+        "min_ground_motion": 0.05,  
         "probability_type": "non_exceedance",
         "probabilities": [[50, 0.98], [50, 0.95], [50, 0.90]],
-        "plot_hazard_curves": True,
+        "plot_hazard_curves": False,
         "max_curves": 10,
         "export_gis_csv": True,
-        "create_hazard_map": True,
-        "generate_summary_plots": True,
+        "create_hazard_map": False,
+        "generate_summary_plots": False,
         "plot_format": "png",
         "plot_dpi": 300,
         "plot_style": "seaborn",
@@ -367,7 +368,7 @@ if __name__ == "__main__":
     
     print(f"Default model: {config['default_model']}")
     print(f"Default period: {config['default_period']} seconds")
-    print(f"Default Vs30: {config['default_vs30']} m/s")
+    print(f"Default Vs30: {config['site_defaults']['vs30']} m/s")
     
     # Show available models
     available = get_available_models()

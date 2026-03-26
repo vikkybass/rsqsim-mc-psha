@@ -12,6 +12,7 @@ import glob
 
 # Import base GMPE configuration
 from configs.config import load_gmpe_config, RSQSIM_WORK_DIR
+from configs.full_california_config import verify_new_polygon
 
 # Setup logging
 logger = logging.getLogger(__name__)
@@ -21,10 +22,40 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 
 # Regional polygon for Los Angeles
+# Regional polygon for Los Angeles (ONSHORE ONLY - excludes offshore areas)
 LA_POLYGON = [
-    [33.043, -116.303], [32.498, -117.104], [33.577, -117.971],
-    [33.649, -118.429], [33.973, -118.658], [34.328, -119.974],
-    [34.619, -119.974], [34.557, -117.132], [33.043, -116.303]
+    # Southern border (San Diego County area)
+    [32.715, -117.157],   # North San Diego County (start)
+    [32.850, -117.250],   # Carlsbad/Oceanside
+    [33.000, -117.400],   # North San Diego County
+    [33.200, -117.600],   # South Orange County
+    
+    # Eastern border (Inland Empire)
+    [33.400, -117.200],   # Eastern OC/Riverside border
+    [33.700, -116.900],   # Riverside area
+    [34.000, -116.500],   # San Bernardino area
+    [34.300, -116.800],   # High Desert (Victorville area)
+    [34.557, -117.132],   # Northeast corner
+    
+    # Northern border (Angeles National Forest)
+    [34.619, -117.500],   # Moving west
+    [34.500, -118.000],   # North of LA
+    [34.400, -118.500],   # Santa Clarita area
+    
+    # Western border (Pacific Coast - STAYING ONSHORE)
+    [34.328, -118.800],   # Ventura County border (moved inland from -119.974)
+    [34.200, -118.900],   # Malibu area (staying onshore)
+    [34.100, -118.900],   # Western LA coast
+    [34.050, -118.700],   # Western LA (avoiding offshore)
+    [34.000, -118.500],   # LAX area
+    [33.900, -118.400],   # South Bay LA
+    [33.750, -118.250],   # Long Beach/San Pedro (staying onshore)
+    [33.600, -118.100],   # Orange County northern coast
+    [33.400, -117.800],   # Huntington Beach/Newport Beach
+    [33.200, -117.600],   # South Orange County coast
+    [33.000, -117.400],   # North San Diego County
+    [32.850, -117.250],   # Carlsbad area
+    [32.715, -117.157],   # Back to start
 ]
 
 # Major cities for visualization
@@ -86,7 +117,7 @@ def generate_paths(mode: str = "sequential"):
     
     return {
         # Input
-        "windows_dir": f"{RSQSIM_WORK_DIR}/data/Catalog_4983/windows/los_angeles/{mode}",
+        "windows_dir": f"/scratch/olawoyiv/rsqsim_data/data/Catalog_4983/windows/los_angeles/{mode}",
         
         # Output
         "output_dir": f"{base_output}/los_angeles/{mode}",
@@ -216,14 +247,14 @@ def load_config(mode: str = "sequential"):
         
         # Site configuration (LA-specific overrides)
         "site": {
-            "grid_mode": True,
+            "grid_mode": False,
             "grid_lat_min": bounds["min_lat"],
             "grid_lat_max": bounds["max_lat"],
             "grid_lon_min": bounds["min_lon"],
             "grid_lon_max": bounds["max_lon"],
             "grid_lat_spacing": 0.1,
             "grid_lon_spacing": 0.1,
-            "sites": LA_EXAMPLE_SITES,
+            "sites": generate_grid_sites(0.1),
             "max_distance_km": 300.0,
             # Inherit vs30, z1p0, scatter settings from base config
             **{k: v for k, v in base_config["site_defaults"].items() 
@@ -262,6 +293,11 @@ def load_config(mode: str = "sequential"):
             # Common settings
             "default_model": "CB14",
             "mechanism": "strike-slip",
+
+            # ── ADD THESE TWO LINES ──────────────────────────────────────────
+            "imt": "SA(1.0)",        # options: "PGA", "SA(0.2)", "SA(1.0)"
+            "period": 1.0,      # 0.01 ≈ PGA, 0.2 = SA(0.2s), 1.0 = SA(1.0s)
+            # ────────────────────────────────────────────────────────────────
         },
         
         # Regional analysis (LA-specific)

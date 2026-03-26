@@ -22,10 +22,32 @@ logger = logging.getLogger(__name__)
 
 # Regional polygon for San Francisco
 SF_POLYGON = [
-    [36.890, -121.148], [36.546, -121.422], [36.535, -122.099],
-    [38.489, -123.207], [38.652, -123.090], [38.692, -122.243],
-    [38.987, -121.344], [38.376, -121.005], [37.503, -121.461],
-    [36.859, -121.135], [36.890, -121.148]
+    # Southern boundary (Monterey Bay area - staying onshore)
+    [36.600, -121.900],   # Monterey area
+    [36.890, -121.750],   # Santa Cruz (adjusted inshore)
+    [37.000, -122.100],   # Santa Cruz coast
+    
+    # Western boundary (Pacific Coast - ONSHORE ONLY)
+    [37.300, -122.300],   # San Mateo coast
+    [37.500, -122.500],   # SF Peninsula (staying onshore, not out to Farallones)
+    [37.800, -122.500],   # San Francisco proper (onshore)
+    [38.000, -123.000],   # Marin coast (adjusted inshore from -123.207)
+    [38.300, -123.050],   # Sonoma coast (staying onshore)
+    [38.489, -123.100],   # Northern Sonoma (adjusted from -123.207)
+    
+    # Northern boundary
+    [38.652, -122.900],   # Inland from coast (adjusted from -123.090)
+    [38.692, -122.243],   # North Bay inland
+    
+    # Eastern boundary (Central Valley edge)
+    [38.987, -121.344],   # Sacramento area
+    [38.703, -122.000],   # Napa Valley
+    [38.376, -121.005],   # Fairfield area
+    [37.503, -121.461],   # Livermore area
+    [37.000, -121.600],   # San Jose area
+    [36.859, -121.400],   # South Bay
+    [36.600, -121.600],   # Monterey Bay east
+    [36.600, -121.900],   # Back to start
 ]
 
 # Major cities for visualization
@@ -70,17 +92,17 @@ def generate_paths(mode: str = "sequential"):
         "windows_dir": f"{RSQSIM_WORK_DIR}/data/Catalog_4983/windows/san_francisco/{mode}",
         
         # Output
-        "output_dir": f"{base_output}/san_francisco/{mode}",
-        "log_dir": f"{RSQSIM_WORK_DIR}/logs/san_francisco/{mode}",
+        "output_dir": f"{base_output}/san_francisco_SA1.0/{mode}",
+        "log_dir": f"{RSQSIM_WORK_DIR}/logs/san_francisco_SA1.0/{mode}",
         
         # Visualizations
-        "viz_dir": f"{base_output}/san_francisco/{mode}/visualizations",
-        "maps_dir": f"{base_output}/san_francisco/{mode}/visualizations/maps",
-        "plots_dir": f"{base_output}/san_francisco/{mode}/visualizations/plots",
-        "gis_dir": f"{base_output}/san_francisco/{mode}/visualizations/gis",
+        "viz_dir": f"{base_output}/san_francisco_SA1.0/{mode}/visualizations",
+        "maps_dir": f"{base_output}/san_francisco_SA1.0/{mode}/visualizations/maps",
+        "plots_dir": f"{base_output}/san_francisco_SA1.0/{mode}/visualizations/plots",
+        "gis_dir": f"{base_output}/san_francisco_SA1.0/{mode}/visualizations/gis",
         
         # Summary
-        "regional_summary_dir": f"{base_output}/san_francisco/{mode}/regional_summary"
+        "regional_summary_dir": f"{base_output}/san_francisco_SA1.0/{mode}/regional_summary"
     }
 
 
@@ -197,14 +219,14 @@ def load_config(mode: str = "sequential"):
         
         # Site configuration (SF-specific overrides)
         "site": {
-            "grid_mode": True,
+            "grid_mode": False,
             "grid_lat_min": bounds["min_lat"],
             "grid_lat_max": bounds["max_lat"],
             "grid_lon_min": bounds["min_lon"],
             "grid_lon_max": bounds["max_lon"],
             "grid_lat_spacing": 0.1,
             "grid_lon_spacing": 0.1,
-            "sites": SF_EXAMPLE_SITES,
+            "sites": generate_grid_sites(0.1),
             "max_distance_km": 300.0,
             # Inherit vs30, z1p0, scatter settings from base config
             **{k: v for k, v in base_config["site_defaults"].items() 
@@ -243,6 +265,11 @@ def load_config(mode: str = "sequential"):
             # Common settings
             "default_model": "CB14",
             "mechanism": "strike-slip",
+
+             #── ADD THESE TWO LINES ──────────────────────────────────────────
+            "imt": "SA(1.0)",        # options: "PGA", "SA(0.2)", "SA(1.0)"
+            "period": 1.0,      # 0.01 ≈ PGA, 0.2 = SA(0.2s), 1.0 = SA(1.0s)
+            # ────────────────────────────────────────────────────────────────
         },
         
         # Regional analysis (SF-specific)
@@ -255,9 +282,9 @@ def load_config(mode: str = "sequential"):
         
         # Performance (SF-specific if different from base)
         "resource_limits": {
-            "max_memory_gb": 16,
+            "max_memory_gb": 96,
             "batch_size": 50,
-            "max_events_per_site": 20000
+            "max_events_per_site": 50000
         }
     }
     

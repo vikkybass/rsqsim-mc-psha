@@ -881,8 +881,12 @@ def interpolate_c_style_simple(hazgm, hazval, target_prob):
         log_hazval_j_minus_1 = math.log10(max(hazval[j-1], 1e-10))
         log_target_prob = math.log10(max(target_prob, 1e-10))
         
-        delthaz = (hazgm[j] - hazgm[j-1]) / (log_hazval_j - log_hazval_j_minus_1)
-        gm_interp = (log_target_prob - log_hazval_j_minus_1) * delthaz + hazgm[j-1]
+        delthaz_denom = log_hazval_j - log_hazval_j_minus_1
+        if abs(delthaz_denom) < 1e-10:
+            gm_interp = (hazgm[j] + hazgm[j-1]) / 2.0
+        else:
+            delthaz = (hazgm[j] - hazgm[j-1]) / delthaz_denom
+            gm_interp = (log_target_prob - log_hazval_j_minus_1) * delthaz + hazgm[j-1]
         
         return float(gm_interp)
         
@@ -2212,10 +2216,19 @@ def interpolate_c_style(hazgm, hazval, target_prob, allow_extrapolation=True):
         log_target_prob = math.log10(max(target_prob, 1e-10))
         
         # Semi-log slope: LINEAR GM / LOG10 PROB
-        delthaz = (hazgm[j] - hazgm[j-1]) / (log_hazval_j - log_hazval_j_minus_1)
-        
-        # Interpolate
-        gm_interp = (log_target_prob - log_hazval_j_minus_1) * delthaz + hazgm[j-1]
+        denom = log_hazval_j - log_hazval_j_minus_1
+        if abs(denom) < 1e-10:
+            # Adjacent points have identical probabilities — use midpoint
+            gm_interp = (hazgm[j] + hazgm[j-1]) / 2.0
+            logger.debug(
+                f"Identical probabilities at points {j-1} and {j}, "
+                f"using midpoint GM: {gm_interp:.4f}g"
+            )
+        else:
+            delthaz = (hazgm[j] - hazgm[j-1]) / denom
+            
+            # Interpolate
+            gm_interp = (log_target_prob - log_hazval_j_minus_1) * delthaz + hazgm[j-1]
         
         logger.debug(
             f"Interpolated between points {j-1} and {j}: "
@@ -2232,9 +2245,12 @@ def interpolate_c_style(hazgm, hazval, target_prob, allow_extrapolation=True):
 
 def extrapolate_power_law(gm_points, prob_points, target_prob, direction='low'):
     """
-    Extrapolate using power law fit in log-log space
+    Semi-log extrapolation matching original C code behavior with dual caps.
     
-    Hazard curves typically follow: log(GM) = a + b*log(P)
+    CORRECTED to match Ran_Haz_new.c (lines 750-753):
+    - Uses SEMI-LOG space (linear GM vs log10 prob), NOT log-log power-law
+    - Dual cap system: min(multiplier × last_GM, absolute_max)
+    - Absolute max = 5.0g for PGA (physically realistic)
     
     Args:
         gm_points: 3+ ground motion values (array)
@@ -2258,71 +2274,69 @@ def extrapolate_power_law(gm_points, prob_points, target_prob, direction='low'):
         return None
     
     try:
-        # Fit in log-log space: log(GM) = a + b*log(P)
-        log_gm = np.log10(gm_points)
-        log_prob = np.log10(prob_points)
+        # SEMI-LOG extrapolation (matches C code)
+        # delthaz = (hazgm[j] - hazgm[j-1]) / (log10(hazval[j]) - log10(hazval[j-1]))
         
-        # Linear regression
-        coeffs = np.polyfit(log_prob, log_gm, deg=1)
-        slope = coeffs[0]
-        intercept = coeffs[1]
+        if direction == 'low':
+            # Use last two points for rare events
+            i1, i2 = -1, -2
+        else:
+            # Use first two points for common events
+            i1, i2 = 0, 1
         
-        # Extrapolate
-        log_target_prob = np.log10(max(target_prob, 1e-10))
-        log_gm_extrap = slope * log_target_prob + intercept
-        gm_extrap = 10**log_gm_extrap
+        log_prob_1 = np.log10(max(prob_points[i1], 1e-10))
+        log_prob_2 = np.log10(max(prob_points[i2], 1e-10))
+        log_target = np.log10(max(target_prob, 1e-10))
         
-        # Compute R² for quality check
-        log_gm_pred = slope * log_prob + intercept
-        ss_res = np.sum((log_gm - log_gm_pred)**2)
-        ss_tot = np.sum((log_gm - np.mean(log_gm))**2)
-        r_squared = 1 - (ss_res / ss_tot) if ss_tot > 0 else 0.0
+        # SEMI-LOG slope: LINEAR GM per LOG10 PROB (NOT log-log power-law)
+        extrap_denom = log_prob_1 - log_prob_2
+        if abs(extrap_denom) < 1e-10:
+            logger.warning("Identical probabilities in extrapolation points, returning nearest")
+            return float(gm_points[i1])
+        delthaz = (gm_points[i1] - gm_points[i2]) / extrap_denom
+        
+        # Linear extrapolation in semi-log space
+        gm_extrap = (log_target - log_prob_1) * delthaz + gm_points[i1]
         
         logger.debug(
-            f"Power law extrapolation ({direction}): "
-            f"P={target_prob:.6e} → GM={gm_extrap:.4f}g "
-            f"(slope={slope:.3f}, R²={r_squared:.3f})"
+            f"Semi-log extrapolation ({direction}): "
+            f"P={target_prob:.6e} → GM_uncapped={gm_extrap:.4f}g "
+            f"(slope={delthaz:.3f}g per log10 unit)"
         )
         
-        # Sanity check: Don't extrapolate too far
+        # ===================================================================
+        # DUAL CAP SYSTEM
+        # ===================================================================
+        
         if direction == 'low':
-            # For rare events (2% in 50yr), be MUCH more conservative
+            # Rare events - apply dual caps
             
-            # Limit 1: Maximum 1.5x the last observed GM (was 2.5x)
-            max_factor = 1.5
-            max_allowed = gm_points[-1] * max_factor
+            # CAP 1: Absolute physical maximum for PGA
+            ABSOLUTE_MAX_PGA = 5.0  # g - realistic upper bound for California
             
-            # Limit 2: Check how far we're extrapolating
-            prob_ratio = prob_points[-1] / target_prob
-            if prob_ratio > 10:
-                # Extrapolating more than 1 order of magnitude - be very conservative
-                max_factor = 1.3
-                max_allowed = gm_points[-1] * max_factor
-                logger.warning(
-                    f"Extrapolating {prob_ratio:.1f}x beyond data, "
-                    f"using conservative limit {max_factor}x"
-                )
+            # CAP 2: Multiplier cap (conservative 1.5x beyond data)
+            max_multiplier = 1.5
+            max_allowed_mult = gm_points[-1] * max_multiplier
             
-            # Limit 3: Check fit quality
-            if r_squared < 0.90:
-                # Poor fit - be even more conservative
-                max_factor = 1.2
-                max_allowed = gm_points[-1] * max_factor
-                logger.warning(
-                    f"Poor extrapolation fit (R²={r_squared:.3f}), "
-                    f"using very conservative limit {max_factor}x"
-                )
+            # Take the MINIMUM of the two caps
+            max_allowed = min(max_allowed_mult, ABSOLUTE_MAX_PGA)
             
-            # Apply limit
+            # Apply cap
             if gm_extrap > max_allowed:
-                logger.warning(
-                    f"Extrapolation too large ({gm_extrap:.3f}g from {gm_points[-1]:.3f}g), "
-                    f"capping at {max_allowed:.3f}g (ratio={gm_extrap/gm_points[-1]:.2f}x → {max_factor}x)"
-                )
+                if gm_extrap > ABSOLUTE_MAX_PGA:
+                    logger.warning(
+                        f"Extrapolation {gm_extrap:.3f}g exceeds physical maximum, "
+                        f"capping at {ABSOLUTE_MAX_PGA}g"
+                    )
+                else:
+                    logger.warning(
+                        f"Extrapolation {gm_extrap:.3f}g exceeds {max_multiplier}x limit, "
+                        f"capping at {max_allowed_mult:.3f}g"
+                    )
                 gm_extrap = max_allowed
         
         elif direction == 'high':
-            # For common events, limit to 0.5x the first observed GM
+            # Common events - floor at 70% of first observed GM
             min_allowed = gm_points[0] * 0.7
             if gm_extrap < min_allowed:
                 logger.warning(
@@ -2330,11 +2344,10 @@ def extrapolate_power_law(gm_points, prob_points, target_prob, direction='low'):
                     f"flooring at {min_allowed:.3f}g"
                 )
                 gm_extrap = min_allowed
+        
         logger.debug(
-            f"Power law extrapolation ({direction}): "
-            f"P={target_prob:.6e} → GM={gm_extrap:.4f}g "
-            f"(slope={slope:.3f}, R²={r_squared:.3f}, "
-            f"ratio={gm_extrap/gm_points[-1]:.2f}x)"
+            f"Final extrapolation ({direction}): "
+            f"P={target_prob:.6e} → GM={gm_extrap:.4f}g"
         )
         
         return float(gm_extrap)

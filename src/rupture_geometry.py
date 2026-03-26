@@ -30,6 +30,12 @@ from functools import lru_cache
 logger = logging.getLogger(__name__)
 
 
+@lru_cache(maxsize=10)
+def _get_transformer(utm_zone: int):
+    """Cache Transformer objects - identical for the same UTM zone, saves ~400MB across 400K events"""
+    return Transformer.from_crs(4326, f"326{utm_zone:02d}", always_xy=True)
+
+
 @dataclass
 class Triangle:
     """Single triangular fault patch"""
@@ -213,9 +219,7 @@ class EventRupture:
         self.slips = slips  # patch_id -> slip (m)
         self.times = times  # patch_id -> first_slip_time (s)
         self.utm_zone = utm_zone
-        self.latlon_to_utm = Transformer.from_crs(
-            4326, f"326{utm_zone:02d}", always_xy=True  # For N hemisphere
-        )
+        self.latlon_to_utm = _get_transformer(utm_zone)
         
         # Pre-calculate bounding box for optimization
         if triangles:
@@ -447,9 +451,6 @@ if __name__ == "__main__":
     # print(f"  Participating patches: {rupture.n_patches}")
     # print(f"  Rrup: {rrup:.2f} km")
     # print(f"  Rjb: {rjb:.2f} km")
-    # print(f"  Nearest patch: {nearest_patch}")
-    
-    passrint(f"  Rjb: {rjb:.2f} km")
     # print(f"  Nearest patch: {nearest_patch}")
     
     pass

@@ -1,6 +1,8 @@
 #!/bin/bash
 # File: submit_parallel_windows.sh
-# ENHANCED VERSION: Accepts command line arguments for region and mode
+# CONFIG-DRIVEN VERSION: Reads all paths from the Python region config.
+# Only change paths in los_angeles_config.py (or other region configs) -
+# this script will pick them up automatically.
 
 set -e
 
@@ -8,7 +10,6 @@ set -e
 # COMMAND LINE ARGUMENT PARSING
 # =============================================================================
 
-# Function to show usage
 show_usage() {
     cat << EOF
 Usage: $0 [REGION] [MODE] [OPTIONS]
@@ -18,39 +19,43 @@ Arguments:
   MODE            Window mode (sequential or random)
 
 Options:
-  --parallel N    Number of parallel jobs (default: 8)
-  --cores N       Cores per job (default: 16)
-  --memory SIZE   Memory per job (default: 32GB)
+  --parallel N    Number of parallel jobs (default: 30)
+  --cores N       Cores per job (default: 48)
+  --memory SIZE   Memory per job (default: 64GB)
   --time TIME     Wall time per job (default: 12:00:00)
   --queue QUEUE   Queue/partition (default: short)
   --help          Show this help
+
+All file paths (windows dir, output dir, log dir) are read from the
+Python region config (e.g., configs/los_angeles_config.py).
+To change paths, edit the config's generate_paths() function.
 
 Examples:
   $0 los_angeles sequential
   $0 san_francisco random
   $0 los_angeles sequential --parallel 4 --cores 48
-  $0 san_francisco sequential --memory 64GB --time 24:00:00
-
-If no arguments provided, uses defaults from script.
 EOF
 }
 
 # =============================================================================
-# DEFAULT CONFIGURATION
+# DEFAULT CONFIGURATION (resource settings only - paths come from config)
 # =============================================================================
 DEFAULT_REGION="los_angeles"
 DEFAULT_MODE="sequential"
-DEFAULT_MAX_PARALLEL=30
-DEFAULT_CORES_PER_JOB=48
-DEFAULT_MEMORY_PER_JOB="64GB"
-DEFAULT_TIME_PER_JOB="2-00:00:00"
-DEFAULT_QUEUE="medium"
+DEFAULT_MAX_PARALLEL=50
+DEFAULT_CORES_PER_JOB=54
+DEFAULT_MEMORY_PER_JOB="96GB"
+DEFAULT_TIME_PER_JOB="5-00:00:00"
+DEFAULT_QUEUE="long"
+
+# BC Cluster storage base (needed for config extraction)
+RSQSIM_WORK_BASE="/scratch"
+RSQSIM_HOME_BASE="rsqsim_mc"
 
 # =============================================================================
 # PARSE COMMAND LINE ARGUMENTS
 # =============================================================================
 
-# Set defaults
 REGION="$DEFAULT_REGION"
 MODE="$DEFAULT_MODE"
 MAX_PARALLEL="$DEFAULT_MAX_PARALLEL"
@@ -113,25 +118,92 @@ done
 # VALIDATE INPUTS
 # =============================================================================
 
-# Validate mode
 if [ "$MODE" != "sequential" ] && [ "$MODE" != "random" ]; then
     echo "❌ Error: MODE must be 'sequential' or 'random', got: $MODE"
     exit 1
 fi
 
-# Validate region (basic check)
 if [ -z "$REGION" ]; then
     echo "❌ Error: REGION cannot be empty"
     exit 1
 fi
 
-# Set windows directory based on arguments
-WINDOWS_DIR="/scratch/$USER/rsqsim_data/data/Catalog_4983/windows/$REGION/$MODE"
+# =============================================================================
+# AUTO-DETECT PROJECT ROOT
+# =============================================================================
 
-echo "🚀 ENHANCED Parallel Window Processing Setup"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+
+if [ ! -f "$PROJECT_ROOT/scripts/run_mc.py" ]; then
+    PROJECT_ROOT="${HOME}/$RSQSIM_HOME_BASE"
+    if [ ! -f "$PROJECT_ROOT/scripts/run_mc.py" ]; then
+        echo "❌ Error: Could not find project root with run_mc.py"
+        echo "Tried: $(dirname "$SCRIPT_DIR") and $PROJECT_ROOT"
+        exit 1
+    fi
+fi
+
+echo "📁 Project root: $PROJECT_ROOT"
+
+# =============================================================================
+# CONFIG-DRIVEN: Extract all paths from the Python region config
+# =============================================================================
+
+echo ""
+echo "📋 Extracting paths from configs.${REGION}_config..."
+
+# Extract paths from the region config
+CONFIG_EXTRACT=$(python -c "
+import sys, os
+sys.path.insert(0, '${PROJECT_ROOT}')
+os.environ.setdefault('RSQSIM_WORK_DIR', '${RSQSIM_WORK_BASE}/${USER}/rsqsim_data')
+
+try:
+    from configs.${REGION}_config import generate_paths
+    paths = generate_paths('${MODE}')
+    
+    for key, value in paths.items():
+        shell_key = 'CONFIG_' + key.upper()
+        print(f'{shell_key}={value}')
+    
+    print('CONFIG_LOADED=true')
+except Exception as e:
+    print(f'CONFIG_LOADED=false')
+    print(f'ERROR: {e}', file=sys.stderr)
+    sys.exit(1)
+" 2>&1)
+
+if [ $? -ne 0 ]; then
+    echo "❌ Failed to extract paths from config:"
+    echo "$CONFIG_EXTRACT"
+    exit 1
+fi
+
+# Parse the extracted paths into shell variables
+eval $(echo "$CONFIG_EXTRACT" | grep -E '^CONFIG_')
+
+if [ "$CONFIG_LOADED" != "true" ]; then
+    echo "❌ Config paths could not be loaded"
+    exit 1
+fi
+
+# Set derived variables from config
+WINDOWS_DIR="$CONFIG_WINDOWS_DIR"
+OUTPUT_DIR="$CONFIG_OUTPUT_DIR"
+LOG_DIR="$CONFIG_LOG_DIR"
+
+echo "✅ Config paths loaded:"
+echo "   Windows: $WINDOWS_DIR"
+echo "   Output:  $OUTPUT_DIR"
+echo "   Logs:    $LOG_DIR"
+echo ""
+
+echo "🚀 Parallel Window Processing Setup (Config-Driven)"
 echo "Region: $REGION"
 echo "Mode: $MODE"
 echo "Windows dir: $WINDOWS_DIR"
+echo "Output dir: $OUTPUT_DIR"
 echo "Max parallel jobs: $MAX_PARALLEL"
 echo "Cores per job: $CORES_PER_JOB"
 echo "Memory per job: $MEMORY_PER_JOB"
@@ -147,10 +219,13 @@ echo ""
 if [ ! -d "$WINDOWS_DIR" ]; then
     echo "❌ Windows directory not found: $WINDOWS_DIR"
     echo ""
-    echo "💡 Available regions and modes:"
-    BASE_WINDOWS_DIR="/scratch/$USER/rsqsim_data/data/Catalog_4983/windows"
+    echo "💡 This path comes from configs/${REGION}_config.py generate_paths()"
+    echo "   Check that the windows_dir path is correct in your config."
+    echo ""
+    echo "💡 Available directories:"
+    BASE_WINDOWS_DIR="$RSQSIM_WORK_BASE/$USER/rsqsim_data/data/Catalog_4983"
     if [ -d "$BASE_WINDOWS_DIR" ]; then
-        find "$BASE_WINDOWS_DIR" -type d -name "*sequential*" -o -name "*random*" | sort
+        find "$BASE_WINDOWS_DIR" -type d -maxdepth 4 | head -20
     fi
     exit 1
 fi
@@ -177,9 +252,26 @@ if [ $TOTAL_WINDOWS -gt 5 ]; then
 fi
 echo ""
 
-# Create tracking directory
+# Create tracking directory (same location as before - separate from application logs)
 TRACKING_DIR="/scratch/$USER/rsqsim_jobs/$REGION/$MODE"
 mkdir -p "$TRACKING_DIR"
+
+# Symlink rsqsim_jobs into home for easy access from JupyterLab
+JOBS_LINK="$HOME/$RSQSIM_HOME_BASE/rsqsim_jobs"
+if [ ! -L "$JOBS_LINK" ]; then
+    ln -sf "/scratch/$USER/rsqsim_jobs" "$JOBS_LINK"
+    echo "✅ Created symlink: $JOBS_LINK -> /scratch/$USER/rsqsim_jobs"
+fi
+
+# Create output directories from config
+echo "Creating output directories from config..."
+for dir_var in CONFIG_OUTPUT_DIR CONFIG_LOG_DIR CONFIG_VIZ_DIR CONFIG_MAPS_DIR CONFIG_PLOTS_DIR CONFIG_GIS_DIR CONFIG_REGIONAL_SUMMARY_DIR; do
+    dir_val="${!dir_var}"
+    if [ -n "$dir_val" ]; then
+        mkdir -p "$dir_val" 2>/dev/null && echo "  ✅ $dir_val" || echo "  ⚠️  Could not create: $dir_val"
+    fi
+done
+echo ""
 
 # =============================================================================
 # SUBMIT INDIVIDUAL WINDOW JOBS
@@ -198,9 +290,10 @@ for ((i=0; i<$TOTAL_WINDOWS; i++)); do
     
     echo "  Submitting job $((i+1))/$TOTAL_WINDOWS: $WINDOW_NAME"
     
-    # FIXED: Submit individual window job with all parameters including --time
+    # Submit individual window job
     JOB_OUTPUT=$(sbatch \
         --job-name="$JOB_NAME" \
+        --account="ebelseismo" \
         --nodes=1 \
         --ntasks=1 \
         --ntasks-per-node=$CORES_PER_JOB \
@@ -209,6 +302,9 @@ for ((i=0; i<$TOTAL_WINDOWS; i++)); do
         --partition=$QUEUE \
         --output="$TRACKING_DIR/${JOB_NAME}_%j.out" \
         --error="$TRACKING_DIR/${JOB_NAME}_%j.err" \
+        --mail-type=END,FAIL \
+        --mail-user=olawoyiv@bc.edu \
+        --export=ALL,RSQSIM_SUBMITTED_BY_PARALLEL=1 \
         scripts/run_on_cluster.sh "$REGION" "$MODE" \
         --cores "$CORES_PER_JOB" \
         --memory "$MEMORY_PER_JOB" \
@@ -238,19 +334,25 @@ done
 # Save job IDs
 echo "${JOB_IDS[@]}" > "$TRACKING_DIR/job_ids.txt"
 
-# Save comprehensive job information
+# Save comprehensive job information (including config paths)
 cat > "$TRACKING_DIR/job_info.txt" << EOF
 REGION=$REGION
 MODE=$MODE
 TOTAL_WINDOWS=$TOTAL_WINDOWS
 SUBMITTED_TIME="$(date)"
 WINDOWS_DIR=$WINDOWS_DIR
-OUTPUT_BASE_DIR=/scratch/$USER/rsqsim_data/output/$REGION/$MODE
+OUTPUT_DIR=$OUTPUT_DIR
+LOG_DIR=$LOG_DIR
 TRACKING_DIR=$TRACKING_DIR
 CORES_PER_JOB=$CORES_PER_JOB
 MEMORY_PER_JOB=$MEMORY_PER_JOB
 TIME_PER_JOB=$TIME_PER_JOB
 QUEUE=$QUEUE
+CONFIG_VIZ_DIR=${CONFIG_VIZ_DIR:-}
+CONFIG_MAPS_DIR=${CONFIG_MAPS_DIR:-}
+CONFIG_PLOTS_DIR=${CONFIG_PLOTS_DIR:-}
+CONFIG_GIS_DIR=${CONFIG_GIS_DIR:-}
+CONFIG_REGIONAL_SUMMARY_DIR=${CONFIG_REGIONAL_SUMMARY_DIR:-}
 EOF
 
 echo ""
@@ -259,12 +361,12 @@ echo "📊 Job IDs: ${JOB_IDS[@]}"
 echo "📂 Tracking dir: $TRACKING_DIR"
 
 # =============================================================================
-# CREATE MONITORING SCRIPT
+# CREATE MONITORING SCRIPT (config-aware)
 # =============================================================================
 
 cat > "$TRACKING_DIR/check_status.sh" << 'EOFSCRIPT'
 #!/bin/bash
-# Monitor job progress
+# Monitor job progress (config-driven paths)
 
 TRACKING_DIR="$(dirname "$0")"
 source "$TRACKING_DIR/job_info.txt"
@@ -275,7 +377,7 @@ echo "==================================="
 echo "Region: $REGION"
 echo "Mode: $MODE"
 echo "Total Windows: $TOTAL_WINDOWS"
-echo "Optimized: 64 cores, 48GB, short queue"
+echo "Output dir: $OUTPUT_DIR"
 echo ""
 
 # Check SLURM queue
@@ -291,24 +393,23 @@ echo "  Pending: $PENDING"
 
 echo ""
 echo "💾 Completed Windows:"
-OUTPUT_DIR="/scratch/$USER/rsqsim_data/output/$REGION/$MODE"
 if [ -d "$OUTPUT_DIR" ]; then
     COMPLETED=$(find "$OUTPUT_DIR" -name "hazard_results_*.txt" 2>/dev/null | wc -l)
     echo "  $COMPLETED / $TOTAL_WINDOWS windows completed"
     
     if [ $COMPLETED -gt 0 ]; then
         echo ""
-        echo "📁 Recent completions:"
+        echo "📝 Recent completions:"
         find "$OUTPUT_DIR" -name "hazard_results_*.txt" -printf "%T@ %p\n" | sort -n | tail -5 | while read timestamp file; do
             echo "  $(basename "$file")"
         done
     fi
 else
-    echo "  Output directory not yet created"
+    echo "  Output directory not yet created: $OUTPUT_DIR"
 fi
 
 echo ""
-echo "🔍 Recent log entries:"
+echo "📝 Recent log entries:"
 find "$TRACKING_DIR" -name "*.out" -mmin -10 2>/dev/null | head -3 | while read logfile; do
     echo "  From: $(basename "$logfile")"
     tail -3 "$logfile" 2>/dev/null | sed 's/^/    /'
@@ -330,14 +431,17 @@ chmod +x "$TRACKING_DIR/check_status.sh"
 # =============================================================================
 
 echo ""
-echo "🔍 Monitor progress:"
+echo "📝 Monitor progress:"
 echo "  squeue -u $USER"
 echo "  $TRACKING_DIR/check_status.sh"
 echo ""
-echo "⏭️  After completion, run multi-window analysis:"
+echo "⭐️  After completion, run multi-window analysis:"
 echo "  $TRACKING_DIR/submit_multiwindow.sh"
 echo ""
-echo "📂 Results will be saved to:"
-echo "  /scratch/$USER/rsqsim_data/output/$REGION/$MODE/visualizations/multi_window_comparisons/"
+echo "📂 Results will be saved to (from config):"
+echo "  $OUTPUT_DIR"
+echo ""
+echo "📋 Paths are controlled by: configs/${REGION}_config.py"
+echo "   To change output location, edit generate_paths() in that config."
 echo ""
 echo "✅ Setup complete!"

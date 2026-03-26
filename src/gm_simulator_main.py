@@ -10,10 +10,8 @@ import argparse
 import time
 import cProfile
 import pstats
-from concurrent.futures import ProcessPoolExecutor, as_completed
 import multiprocessing as mp
 from src.memory_manager import MemoryManager, BatchProcessor
-from src.spatial_indexing import SpatialCatalogIndex
 from src.rupture_geometry import (
     RSQSimGeometryReader,
     RSQSimCatalogReader,
@@ -24,26 +22,56 @@ from src.rupture_geometry import (
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
+# ============================================================================
+# Module-level globals for worker processes (memory-optimized parallelism)
+# ============================================================================
+_worker_catalog_events = None
+_worker_geometry = None
+_worker_rupture_cache = None
+_worker_site_config = None
+_worker_default_model = None
+
+
+def _init_worker(catalog_events, geometry, rupture_cache, site_config, default_model):
+    """
+    Initializer for worker processes in mp.Pool.
+    Called once per worker when the pool starts.
+    Data is inherited via fork() copy-on-write, NOT pickled per task.
+    """
+    global _worker_catalog_events, _worker_geometry, _worker_rupture_cache
+    global _worker_site_config, _worker_default_model
+    
+    _worker_catalog_events = catalog_events
+    _worker_geometry = geometry
+    _worker_rupture_cache = rupture_cache
+    _worker_site_config = site_config
+    _worker_default_model = default_model
+
+
+def _process_site_wrapper(site_data):
+    """
+    Lightweight wrapper that only receives site_data (3 values: index, lat, lon).
+    Reads shared data from module globals set by _init_worker.
+    """
+    return process_single_site((
+        site_data,
+        _worker_catalog_events,
+        _worker_site_config,
+        _worker_default_model,
+        _worker_geometry,
+        _worker_rupture_cache
+    ))
+
+
 def split_sites_across_nodes(sites):
-    """FIXED: Force single-node processing to avoid result collection issues"""
+    """Force single-node processing to avoid result collection issues"""
     import os
     
-    # CRITICAL FIX: Always process all sites on single node
-    # This prevents result fragmentation across multiple nodes
-    logger.info(f"🔄 Processing all {len(sites)} sites on single node (multi-node disabled)")
-    logger.info("📌 This ensures complete results without complex node coordination")
-    
-    # Log what we would have done in multi-node mode (for debugging)
-    node_id = int(os.environ.get('SLURM_PROCID', 0))
     total_nodes = int(os.environ.get('SLURM_NPROCS', 1))
-    
     if total_nodes > 1:
-        logger.info(f"ℹ️  SLURM detected {total_nodes} nodes, but forcing single-node processing")
-        logger.info(f"ℹ️  Current node ID: {node_id}")
-        logger.info(f"ℹ️  Without this fix, this node would process ~{len(sites)//total_nodes} sites")
-        logger.info(f"ℹ️  Now processing all {len(sites)} sites for complete results")
+        logger.info(f"SLURM detected {total_nodes} nodes, forcing single-node processing for {len(sites)} sites")
     
-    return sites  # Return ALL sites to ensure complete processing
+    return sites
 
 def get_window_time_range_from_results(all_site_results):
     """Extract actual time range from synthetic events across all sites"""
@@ -98,6 +126,7 @@ from src.new_Ran import (
     safe_open_file,
     # Import visualization functions from new_Ran.py
     plot_hazard_curves,
+    calculate_distance_vectorized,
     visualize_hazard_results,
     create_hazard_map,
     get_top_hazard_sites,
@@ -200,183 +229,176 @@ def generate_regional_sites(bounds: Dict, site_config: Dict) -> List[Tuple[float
 
 def process_single_site(args):
     """
-    Process a single site - FULLY FIXED with PyGMM integration
+    Process a single site - OPTIMIZED with vectorized pre-filtering
     
-    FIXES:
+
+    OPTIMIZATIONS:
+    - Uses calculate_distance_vectorized() for bulk epicentral distance filtering
+    - Only iterates over nearby events (skips distant events entirely)
+
+    FIXES (preserved):
     - Uses fixed gmpe_adapter with proper distance calculations
     - Passes EventRupture for accurate R_rup and R_jb
     - Includes width and dip in calculations
     """
     site_data, catalog_events, site_config, default_model, geometry, rupture_cache = args
     site_idx, site_lat, site_lon = site_data
-    
-    # Import here to avoid issues in multiprocessing
+
     import logging
+    import numpy as np
     logger = logging.getLogger(__name__)
-    
+
     logger.info(f"Processing site {site_idx + 1}: ({site_lat:.4f}, {site_lon:.4f})")
-    
-    # Get filtering threshold from config
+
+    # Get filtering parameters
     min_threshold = site_config.get('min_ground_motion')
+
     if min_threshold is None:
         min_threshold = site_config.get('output_settings', {}).get('min_ground_motion', 0.05)
+
     
+
     max_distance = site_config.get('max_distance_km')
+
     if max_distance is None:
         max_distance = site_config.get('simulation', {}).get('filtering', {}).get('max_distance_km', 300.0)
-    
-    logger.debug(f"Using threshold: {min_threshold}g, max distance: {max_distance}km")
+
+
     vs30 = site_config.get('vs30', 760.0)
-    
-    # =========================================================================
-    # FIX: Import from fixed modules
-    # =========================================================================
     gmpe_config = site_config.get('gmpe', {})
-    
+
     use_ensemble = gmpe_config.get('use_ensemble', True)
     models = gmpe_config.get('models', ['ASK14', 'BSSA14', 'CB14', 'CY14'])
     weights = gmpe_config.get('ensemble_weights', None)
     mechanism = gmpe_config.get('mechanism', 'strike-slip')
-    
+    period = gmpe_config.get('period', 0.01)
+    imt_label = gmpe_config.get('imt', 'PGA')
+
     from src.gmpe_calculator import GMPECalculator
-    
-    calculator = GMPECalculator(
-        models=models,              # ✅ From config
-        weights=weights             # ✅ From config (custom weights)
-    )
-    
+    calculator = GMPECalculator(models=models, weights=weights)
+
     adapter = RSQSimGMPEAdapter(
-        geometry_reader=geometry,  # Pass geometry for distance calculations
-        calculator=calculator,      #pass custom calculator with ensemble settings
-        use_ensemble=use_ensemble,         # Use NSHM 2023 weighted ensemble
+        geometry_reader=geometry,
+        calculator=calculator,
+        use_ensemble=use_ensemble,
         vs30=vs30,
         mechanism=mechanism
     )
+
     
+
+    # =========================================================================
+    # OPTIMIZATION: Vectorized epicentral distance pre-filter
+    # Uses existing calculate_distance_vectorized from new_Ran.py
+    # Replaces ~396k individual geodesic() calls with one numpy operation
+    # =========================================================================
+    coords = np.array([[e.cent_lat, e.cent_lon] for e in catalog_events])
+    epic_dists_km = calculate_distance_vectorized(site_lat, site_lon, coords)
+
+    nearby_mask = epic_dists_km <= (max_distance + 50.0)
+    nearby_indices = np.where(nearby_mask)[0]
+    events_too_distant = int((~nearby_mask).sum())
+
+    logger.info(f"  Vectorized pre-filter: {len(nearby_indices)} / {len(catalog_events)} events within {max_distance + 50:.0f}km")
+
+    
+
     # Storage for significant events
     synthetic_events = []
-    
+
     # Counters for statistics
-    total_events_processed = 0
+    total_events_processed = len(catalog_events)
     events_above_threshold = 0
     events_below_threshold = 0
-    events_too_distant = 0
+
     
-    # Process each event from the RSQSim synthetic catalog
-    for i, event in enumerate(catalog_events):
-        total_events_processed += 1
-        
+    # =========================================================================
+    # Only iterate over nearby events (the expensive part: rupture distances + GMPE)
+    # =========================================================================
+
+    for idx in nearby_indices:
+        event = catalog_events[idx]
+        epicentral_dist = epic_dists_km[idx]
+
         try:
-            # STEP 1: Calculate epicentral distance first (fast filter)
-            epicentral_dist = calculate_distance(
-                site_lat, site_lon, 
-                event.cent_lat, event.cent_lon,
-                cached=True
-            )
-            
-            # STEP 2: Early rejection using epicentral distance
-            # Add 50km buffer to account for maximum rupture extent
-            if epicentral_dist > max_distance + 50.0:
-                events_too_distant += 1
-                continue
-            
-            # =========================================================================
-            # FIX: Get EventRupture for proper distance calculations
-            # =========================================================================
+            # Get EventRupture for proper distance calculations
             event_rupture = None
             if rupture_cache is not None and event.event_id in rupture_cache:
                 try:
                     event_rupture = rupture_cache[event.event_id]
-                    
-                    # Quick distance check using rupture
                     rrup, rjb, nearest_patch = event_rupture.distance_to_site_latlon(
                         site_lat, site_lon
                     )
-                    
-                    # Skip if beyond max distance
+
                     if rrup > max_distance:
                         events_too_distant += 1
-                        continue
-                    
-                    if i < 10:  # Log first few events for debugging
-                        logger.debug(
-                            f"Event {event.event_id}: M{event.magnitude:.2f}, "
-                            f"Epicentral={epicentral_dist:.1f}km, "
-                            f"Rrup={rrup:.1f}km, Rjb={rjb:.1f}km, "
-                            f"Patches={event_rupture.n_patches}"
-                        )
-                    
+                        continue 
+
                 except Exception as e:
                     logger.debug(f"Rupture distance failed for event {event.event_id}: {e}")
                     event_rupture = None
-                    
-                    # Fallback distance check
+
                     if epicentral_dist > max_distance:
                         events_too_distant += 1
                         continue
+
             else:
-                # No rupture cache - use epicentral distance
                 if epicentral_dist > max_distance:
                     events_too_distant += 1
                     continue
-            
-            # =========================================================================
-            # FIX: Calculate ground motion using fixed adapter
-            # This now properly uses:
-            # - EventRupture for accurate R_rup and R_jb
-            # - Correct width calculation with dip
-            # - Model-specific scenarios
-            # - NSHM 2023 weighted ensemble
-            # =========================================================================
+
+            # Calculate ground motion
             gm_result = adapter.calculate_ground_motion_from_event(
                 event=event,
                 site_lat=site_lat,
                 site_lon=site_lon,
-                event_rupture=event_rupture,  # ✅ Pass EventRupture for proper distances
+                event_rupture=event_rupture,
                 vs30=vs30,
-                period=0.01  # PGA
+                period=period
             )
-            
-            # Extract results
-            log10_pga = gm_result['log10_pga']
-            pga_g = gm_result['pga_g']
-            
-            # Log detailed info for first few events
-            if i < 5:
-                logger.debug(
-                    f"Event {event.event_id} ground motion: "
-                    f"PGA={pga_g:.4f}g, "
-                    f"Rrup={gm_result['distance_rup']:.2f}km, "
-                    f"Rjb={gm_result['distance_jb']:.2f}km, "
-                    f"Width={gm_result['width']:.2f}km, "
-                    f"Dip={gm_result['dip']:.1f}°"
-                )
-            
-            # =========================================================================
+
+            # Extract median results
+            log10_im = gm_result['log10_pga']
+            im_g = gm_result['pga_g']
+
+            # ================================================================
+            # SAMPLE ALEATORY VARIABILITY (sigma)
+            # Standard PSHA practice: ln(PGA) = ln(median) + epsilon * sigma
+            # Without this, all events of same M/R produce identical PGA,
+            # creating step-function hazard curves that underestimate tail
+            # probabilities driving 2% in 50yr hazard.
+            # See test_rsqsim_psha_diagnostic.py Tests 2-5 for validation.
+            # ================================================================
+            sigma = gm_result.get('total_stddev', gm_result.get('stddev', 0.6))
+            epsilon = np.random.standard_normal()
+            epsilon = np.clip(epsilon, -3, 3)  # Truncate at +/-3 sigma (USGS practice)
+            im_g = im_g * np.exp(epsilon * sigma)
+            log10_im = np.log10(im_g)
+
             # Filter by threshold
-            # =========================================================================
-            if pga_g >= min_threshold:
+            if im_g >= min_threshold:
+
                 # Create MaxAcc object for hazard analysis
                 synthetic_event = MaxAcc(
                     time=event.time,
                     lat=event.cent_lat,
                     lon=event.cent_lon,
                     mag=event.magnitude,
-                    log10_a=log10_pga,
+                    log10_a=log10_im,
                     epic_d=gm_result['distance_rup']  # Use proper rupture distance
                 )
                 
                 synthetic_events.append(synthetic_event)
                 events_above_threshold += 1
             else:
-                events_below_threshold += 1
-                
+                events_below_threshold += 1    
+
         except Exception as e:
             logger.warning(f"Error processing event {event.event_id}: {e}")
             import traceback
             logger.debug(traceback.format_exc())
             continue
-    
+
     # Log filtering statistics
     logger.info(f"Site {site_idx + 1} filtering results:")
     logger.info(f"  Total events in catalog: {total_events_processed}")
@@ -384,11 +406,11 @@ def process_single_site(args):
     logger.info(f"  Events processed for GM: {total_events_processed - events_too_distant}")
     logger.info(f"  Events above threshold ({min_threshold}g): {events_above_threshold}")
     logger.info(f"  Events below threshold (filtered): {events_below_threshold}")
-    
+
     if total_events_processed > 0:
         filter_rate = (events_above_threshold / total_events_processed) * 100
         logger.info(f"  Retention rate: {filter_rate:.2f}%")
-    
+
     return {
         'site_lat': site_lat,
         'site_lon': site_lon,
@@ -425,25 +447,19 @@ def simulate_ground_motion_for_window(
     os.makedirs(os.path.join(viz_output_dir, "plots"), exist_ok=True)
     os.makedirs(os.path.join(viz_output_dir, "gis"), exist_ok=True)
     
-    # =========================================================================
     # STEP 1: Load Geometry and Catalog Readers
-    # =========================================================================
     try:
         geometry_file = config.get('geom_paths', {}).get('geometry_file', 
                                                          '/home/olawoyiv/rsqsim_mc/data/Catalog_4983/geometry.flt')
-        
-        logger.info(f"Loading RSQSim geometry from {geometry_file}")
         geometry = RSQSimGeometryReader(geometry_file)
-        logger.info(f"Loaded {len(geometry.patches)} fault patches")
+        logger.info(f"Loaded {len(geometry.patches)} fault patches from {geometry_file}")
     except Exception as e:
         logger.warning(f"Could not load geometry: {e}. Falling back to epicentral distance")
         geometry = None
 
-    # Load catalog readers for rupture reconstruction
     try:
         catalog_base = config.get('geom_paths', {}).get('catalog_base', 
                                                         '/home/olawoyiv/rsqsim_mc/data/Catalog_4983')
-        
         catalog_reader = RSQSimCatalogReader(
             f"{catalog_base}/catalog.eList",
             f"{catalog_base}/catalog.pList",
@@ -455,9 +471,7 @@ def simulate_ground_motion_for_window(
         logger.warning(f"Could not load catalog readers: {e}")
         catalog_reader = None
     
-    # =========================================================================
     # STEP 2: Load RSQSim Catalog as RSQSimEvent Objects
-    # =========================================================================
     try:
         catalog_df = pd.read_csv(window_file)
         logger.info(f"Loaded RSQSim synthetic catalog: {len(catalog_df)} events from {window_file}")
@@ -467,9 +481,6 @@ def simulate_ground_motion_for_window(
     
     from src.gmpe_adapter import RSQSimEvent
     
-    logger.info("✅ Loading RSQSim catalog")
-    
-    # Load as RSQSimEvent objects
     catalog_events = []
     for idx, row in catalog_df.iterrows():
         try:
@@ -479,54 +490,34 @@ def simulate_ground_motion_for_window(
             logger.warning(f"Error loading event {idx}: {e}")
             continue
     
-    logger.info(f"✅ Loaded {len(catalog_events)} RSQSimEvent objects")
+    logger.info(f"Loaded {len(catalog_events)} RSQSimEvent objects")
     
-    # Show catalog statistics
     if catalog_events:
-        logger.info(f"   Sample event: M{catalog_events[0].magnitude:.1f}, "
-                   f"depth_tor={catalog_events[0].get_ztor():.1f}km, "
-                   f"width={catalog_events[0].get_rupture_width():.1f}km")
-        
         mags = [e.magnitude for e in catalog_events]
         lats = [e.cent_lat for e in catalog_events]
         lons = [e.cent_lon for e in catalog_events]
-        
-        logger.info(f"Catalog statistics:")
         logger.info(f"  Magnitude range: {min(mags):.1f} to {max(mags):.1f}")
         logger.info(f"  Spatial bounds: lat [{min(lats):.2f}, {max(lats):.2f}], "
                    f"lon [{min(lons):.2f}, {max(lons):.2f}]")
     
-    # =========================================================================
     # STEP 3: Get GMPE Configuration
-    # =========================================================================
-    # ✅ FIX: Check for ensemble mode BEFORE setting default_model
     gmpe_cfg = config.get('gmpe', {})
 
     if gmpe_cfg.get('use_ensemble', False):
-        # Ensemble mode - create descriptive name
         models = gmpe_cfg.get('models', [])
         weights = gmpe_cfg.get('ensemble_weights', {})
         
-        # Format ensemble name for output
         if len(models) == 4 and set(models) == {'ASK14', 'BSSA14', 'CB14', 'CY14'}:
             default_model = "NSHM2023-Ensemble(ASK14+BSSA14+CB14+CY14)"
         else:
-            model_str = '+'.join(sorted(models))
-            default_model = f"Ensemble({model_str})"
+            default_model = f"Ensemble({'+'.join(sorted(models))})"
         
-        logger.info(f"✓ Using ensemble with {len(models)} models:")
-        for model in models:
-            weight = weights.get(model, 0.0)
-            logger.info(f"    {model}: weight={weight:.3f}")
-        logger.info(f"  Output will show: {default_model}")
+        logger.info(f"Using ensemble: {default_model}")
     else:
-        # Single model mode
         default_model = gmpe_cfg.get('default_model', 'CB14')
-        logger.info(f"✓ Using single model: {default_model}")
+        logger.info(f"Using single model: {default_model}")
         
-    # =========================================================================
     # STEP 4: Generate Sites
-    # =========================================================================
     if site_config.get('grid_mode', True):
         sites = generate_regional_sites(regional_bounds, site_config)
     else:
@@ -534,18 +525,15 @@ def simulate_ground_motion_for_window(
                                            site_config.get('lon', -118.25))])
         logger.info(f"Using {len(sites)} individual sites from configuration")
     
-    # Split sites across nodes for parallel processing
     sites = split_sites_across_nodes(sites)
     
-    # =========================================================================
     # STEP 5: Set Filtering Parameters
-    # =========================================================================
     min_gm = config.get('output_settings', {}).get('min_ground_motion')
     if min_gm is None:
         raise ValueError("Missing 'min_ground_motion' in config['output_settings']")
     
     site_config['min_ground_motion'] = min_gm
-    site_config['gmpe'] = gmpe_cfg  # ✅ Pass GMPE config to workers
+    site_config['gmpe'] = gmpe_cfg
     
     if 'max_distance_km' not in site_config:
         max_dist = config.get('simulation', {}).get('filtering', {}).get('max_distance_km')
@@ -553,14 +541,9 @@ def simulate_ground_motion_for_window(
             max_dist = config.get('computation', {}).get('maximum_distance', 300.0)
         site_config['max_distance_km'] = max_dist
     
-    logger.info(f"Ground motion filtering settings:")
-    logger.info(f"  Minimum threshold: {site_config['min_ground_motion']}g")
-    logger.info(f"  Maximum distance: {site_config['max_distance_km']}km")
-    logger.info(f"  Expected to filter out ~95-99% of event-site combinations")
+    logger.info(f"Filtering: min_gm={site_config['min_ground_motion']}g, max_dist={site_config['max_distance_km']}km")
     
-    # =========================================================================
-    # STEP 6: Build Rupture Cache (CRITICAL OPTIMIZATION)
-    # =========================================================================
+    # STEP 6: Build Rupture Cache
     rupture_cache = None
     
     if catalog_reader and geometry and catalog_events:
@@ -575,134 +558,95 @@ def simulate_ground_motion_for_window(
                 rupture_cache[int(event_id)] = catalog_reader.get_event_rupture(
                     int(event_id), geometry
                 )
-                
-                if (idx + 1) % 100 == 0:
-                    elapsed = time.time() - start_time
-                    logger.info(f"  Built {idx+1}/{len(unique_event_ids)} ruptures "
-                               f"({elapsed:.1f}s, {elapsed/(idx+1):.2f}s per event)")
             except Exception as e:
                 logger.warning(f"Could not build rupture for event {event_id}: {e}")
         
-        logger.info(f"Rupture cache built: {len(rupture_cache)} events in {time.time()-start_time:.1f}s")
-        
-        # Analyze cache composition
-        if rupture_cache:
-            patch_counts = [rup.n_patches for rup in rupture_cache.values()]
-            logger.info(f"Cache composition:")
-            logger.info(f"  Total events: {len(rupture_cache)}")
-            logger.info(f"  Average patches/event: {np.mean(patch_counts):.1f}")
-            logger.info(f"  Max patches: {max(patch_counts)}")
-    
-    # =========================================================================
-    # STEP 7: Parallel Processing Setup
-    # =========================================================================
-    slurm_cpus = int(os.getenv("SLURM_CPUS_PER_TASK", "0")) or mp.cpu_count()    
+        elapsed = time.time() - start_time
+        patch_counts = [rup.n_patches for rup in rupture_cache.values()] if rupture_cache else [0]
+        logger.info(f"Rupture cache built: {len(rupture_cache)} events in {elapsed:.1f}s "
+                   f"(avg {np.mean(patch_counts):.0f} patches/event, max {max(patch_counts)})")
+
+
+    slurm_cpus = int(os.getenv("SLURM_CPUS_PER_TASK", "0")) or mp.cpu_count()
     max_workers = min(slurm_cpus, len(sites))
-
-    logger.info(f"Core Utilization Check:")
-    logger.info(f"  SLURM_CPUS_PER_TASK env var: {os.getenv('SLURM_CPUS_PER_TASK', 'NOT SET')}")
-    logger.info(f"  Detected available cores: {slurm_cpus}")
-    logger.info(f"  Sites to process: {len(sites)}")
-    logger.info(f"  Workers spawned: {max_workers}")
-    if max_workers < slurm_cpus:
-        logger.warning(f"  Only using {max_workers}/{slurm_cpus} cores (not enough sites)")
-
-    logger.info(f"Using {max_workers} parallel workers for {len(sites)} sites")
     
-    # Prepare data for parallel processing
     site_data_list = [(i, lat, lon) for i, (lat, lon) in enumerate(sites)]
     
-    # Create arguments for each worker - ✅ USES catalog_events NOT catalog_arrays
-    worker_args = [
-        (site_data, catalog_events, site_config, default_model, geometry, rupture_cache)
-        for site_data in site_data_list
-    ]
+    # Sort heaviest sites first (near major faults) for better load balancing
+    fault_center_lat, fault_center_lon = 35.5, -118.0
+    site_data_list.sort(
+        key=lambda x: abs(x[1] - fault_center_lat) + abs(x[2] - fault_center_lon)
+    )
     
-    # =========================================================================
-    # STEP 8: Process Sites in Parallel
-    # =========================================================================
+    logger.info(f"Parallel setup: {max_workers} workers for {len(sites)} sites "
+               f"(SLURM_CPUS={os.getenv('SLURM_CPUS_PER_TASK', 'NOT SET')})")
+    
+    # STEP 8: Process Sites in Parallel using mp.Pool with initializer
+    # Data is shared via fork() copy-on-write, NOT pickled per task
     all_site_results = []
     
-    with ProcessPoolExecutor(max_workers=max_workers) as executor:
-        future_to_site = {
-            executor.submit(process_single_site, args): args[0] 
-            for args in worker_args
-        }
+    with mp.Pool(
+        processes=max_workers,
+        initializer=_init_worker,
+        initargs=(catalog_events, geometry, rupture_cache, site_config, default_model)
+    ) as pool:
         
         completed = 0
         total_events_above_threshold = 0
         total_events_processed = 0
         total_events_too_distant = 0
         
-        for future in as_completed(future_to_site):
+        for site_result in pool.imap_unordered(_process_site_wrapper, site_data_list, chunksize=1):
             try:
-                site_result = future.result()
                 all_site_results.append(site_result)
                 completed += 1
 
-                # Memory cleanup every 200 sites
                 if completed % 200 == 0:
                     import gc
                     gc.collect()
                     
-                # Track filtering statistics
                 stats = site_result['filtering_stats']
                 total_events_processed += stats['processed']
                 total_events_above_threshold += stats['above_threshold']
                 total_events_too_distant += stats['too_distant']
                 
-                # Log progress every 100 sites
                 if completed % 100 == 0:
-                    if total_events_processed > 0:
-                        overall_filter_rate = (total_events_above_threshold / total_events_processed * 100)
-                    else:
-                        overall_filter_rate = 0
-                        
-                    logger.info(f"Completed {completed}/{len(sites)} sites ({100*completed/len(sites):.1f}%)")
-                    logger.info(f"Overall filtering: {total_events_above_threshold:,} significant / "
-                               f"{total_events_processed:,} processed ({overall_filter_rate:.2f}%)")
+                    overall_filter_rate = (total_events_above_threshold / total_events_processed * 100) if total_events_processed > 0 else 0
+                    logger.info(f"Progress: {completed}/{len(sites)} sites ({100*completed/len(sites):.1f}%) - "
+                               f"{total_events_above_threshold:,} significant / {total_events_processed:,} processed ({overall_filter_rate:.2f}%)")
                     
             except Exception as e:
-                site_data = future_to_site[future]
-                logger.error(f"Error processing site {site_data}: {e}")
+                logger.error(f"Error processing a site: {e}")
     
-    # =========================================================================
-    # STEP 9: Processing Complete - Show Statistics
-    # =========================================================================
+    # STEP 9: Processing Complete
     logger.info(f"\n===== GROUND MOTION PROCESSING COMPLETE =====")
-    logger.info(f"Total sites processed: {completed}")
-    logger.info(f"Total event-site combinations: {len(catalog_events) * completed:,}")
-    logger.info(f"Events too distant (skipped): {total_events_too_distant:,}")
-    logger.info(f"Ground motion calculations: {total_events_processed:,}")
-    logger.info(f"Events above threshold (significant): {total_events_above_threshold:,}")
-    logger.info(f"Events below threshold (filtered out): {total_events_processed - total_events_above_threshold:,}")
+    logger.info(f"Sites: {completed}, Events processed: {total_events_processed:,}, "
+               f"Significant: {total_events_above_threshold:,}, Distant (skipped): {total_events_too_distant:,}")
     
     if total_events_processed > 0:
-        overall_filter_rate = ((total_events_processed - total_events_above_threshold) / total_events_processed) * 100
-        logger.info(f"Overall filtering efficiency: {overall_filter_rate:.1f}% filtered out")
+        filter_pct = ((total_events_processed - total_events_above_threshold) / total_events_processed) * 100
+        logger.info(f"Filtering efficiency: {filter_pct:.1f}% filtered out")
     
     avg_events_per_site = total_events_above_threshold / completed if completed > 0 else 0
-    logger.info(f"Average significant events per site: {avg_events_per_site:.1f}")
-    
-    # Validation check
     if avg_events_per_site > 5000:
-        logger.warning(f"⚠️  Many events per site ({avg_events_per_site:.0f}). "
-                      f"Consider raising min_ground_motion threshold.")
+        logger.warning(f"Many events per site ({avg_events_per_site:.0f}). Consider raising min_ground_motion.")
     elif avg_events_per_site < 10:
-        logger.warning(f"⚠️  Very few events per site ({avg_events_per_site:.0f}). "
-                      f"Consider lowering min_ground_motion threshold.")
+        logger.warning(f"Very few events per site ({avg_events_per_site:.0f}). Consider lowering min_ground_motion.")
     else:
-        logger.info(f"✅ Events per site looks reasonable for hazard analysis")
+        logger.info(f"Average significant events per site: {avg_events_per_site:.1f}")
     
     # =========================================================================
     # STEP 10: Build Hazard Curves
     # =========================================================================
     logger.info("\n===== BUILDING HAZARD CURVES =====")
     
-    # Generate output filenames
+    # Generate output filenames — stamped with IMT
     base_name = os.path.splitext(os.path.basename(window_file))[0]
-    main_output_file = os.path.join(output_dir, f"hazard_results_{base_name}.txt")
-    summary_csv = os.path.join(output_dir, f"summary_{base_name}.csv")
+    imt_label = site_config.get('gmpe', {}).get('imt', 'PGA')
+    imt_str = imt_label.replace('(', '').replace(')', '').replace('.', 'p')
+    # → "PGA", "SA0p2", "SA1p0"
+    main_output_file = os.path.join(output_dir, f"hazard_results_{base_name}_{imt_str}.txt")
+    summary_csv = os.path.join(output_dir, f"summary_{base_name}_{imt_str}.csv")
     
     # Get synduration from config
     synduration = config.get('synduration')
@@ -943,7 +887,7 @@ def simulate_ground_motion_for_window(
     logger.info(f"📅 Window time range: {window_time_range}")
     
     try:
-        metadata_file = os.path.join(output_dir, f"window_metadata_{base_name}.txt")
+        metadata_file = os.path.join(output_dir, f"window_metadata_{base_name}_{imt_str}.txt")
         with open(metadata_file, 'w') as f:
             f.write(f"Window file: {os.path.basename(window_file)}\n")
             f.write(f"Time range: {window_time_range}\n")
@@ -999,12 +943,12 @@ def run_regional_batch_simulation(
     # FIXED: Initialize memory management with proper error handling
     try:
         memory_manager = MemoryManager(
-            max_memory_gb=config.get('max_memory_gb', 16),
+            max_memory_gb=config.get('resource_limits', {}).get('max_memory_gb', 16),
             warning_threshold=0.8
         )
         
         batch_processor = BatchProcessor(
-            batch_size=config.get('batch_size', 50),
+            batch_size=config.get('resource_limits', {}).get('batch_size', 50),
             max_events_per_site=config.get('max_events_per_site', 10000)
         )
         
@@ -1019,37 +963,20 @@ def run_regional_batch_simulation(
         memory_manager = None
         batch_processor = None
 
-    # ===== ADD RESOURCE MONITORING =====
+    # Resource monitoring
     import psutil
     import shutil
     
-    # Get system information
     process = psutil.Process()
     start_memory_mb = process.memory_info().rss / 1024 / 1024
+    available_gb = psutil.virtual_memory().available / (1024**3)
+    config_memory_gb = config.get('resource_limits', {}).get('max_memory_gb', 16)
     
-    logger.info(f"🔧 System Status at Start:")
-    logger.info(f"  Available Memory: {psutil.virtual_memory().available / (1024**3):.1f}GB")
-    logger.info(f"  Process Memory: {start_memory_mb:.1f}MB")
-    logger.info(f"  CPU Count: {psutil.cpu_count()}")
+    logger.info(f"System: {available_gb:.1f}GB available, {psutil.cpu_count()} CPUs, "
+               f"process at {start_memory_mb:.0f}MB")
     
-    # Check disk space
-    try:
-        output_disk_free = shutil.disk_usage(output_dir).free / (1024**3)
-        logger.info(f"  Output Disk Space: {output_disk_free:.1f}GB free")
-        
-        if output_disk_free < 5.0:
-            logger.warning(f"⚠️  Low disk space: {output_disk_free:.1f}GB")
-    except Exception as e:
-        logger.warning(f"⚠️  Could not check disk space: {e}")
-    
-    # Validate memory requirements
-    config_memory_gb = config.get('max_memory_gb', 16)
-    available_memory_gb = psutil.virtual_memory().available / (1024**3)
-    
-    if config_memory_gb > available_memory_gb * 0.8:
-        logger.warning(f"⚠️  Config requests {config_memory_gb}GB but only {available_memory_gb:.1f}GB available")
-    else:
-        logger.info(f"✅ Memory requirements OK: {config_memory_gb}GB requested, {available_memory_gb:.1f}GB available")
+    if config_memory_gb > available_gb * 0.8:
+        logger.warning(f"Config requests {config_memory_gb}GB but only {available_gb:.1f}GB available")
     
     # Create batch processor
     batch_processor = BatchProcessor(
@@ -1103,17 +1030,22 @@ def run_regional_batch_simulation(
         if window_files:
             logger.info(f"✅ Found {len(window_files)} files with user pattern: {window_pattern}")
         else:
-            logger.warning(f"⚠️  No files found with user pattern: {window_pattern}")
+            logger.error(f"❌ No files found with user pattern: {window_pattern}")
             logger.info("Available files in directory:")
             all_files = [f for f in os.listdir(windows_dir) if f.endswith('.csv')]
             for file in all_files[:10]:  # Show first 10
                 logger.info(f"  - {file}")
             if len(all_files) > 10:
                 logger.info(f"  ... and {len(all_files) - 10} more files")
+            
+            # STRICT MODE: Don't fall back, just exit
+            logger.error("❌ TERMINATING: User-specified pattern not found and no fallback allowed")
+            logger.info(f"💡 Tip: You requested mode '{detected_mode}' - ensure files are in the correct directory")
+            return
 
-    # FALLBACK: If no user pattern or user pattern failed, try automatic detection
+    # FALLBACK: If no user pattern specified, try automatic detection
     if not window_files:
-        logger.info("Trying automatic pattern detection...")
+        logger.info("No user pattern specified, trying automatic pattern detection...")
         search_patterns = [
             f"{region_name}*{detected_mode}*.csv",  # Full_california_single*sequential*.csv
             f"{region_name}*.csv",                  # Full_california_single*.csv  
@@ -1164,22 +1096,13 @@ def run_regional_batch_simulation(
         logger.info(f"="*80)
 
         # ===== ADD MEMORY CHECK BEFORE EACH WINDOW =====
-        # Monitor memory usage before each window
-        if i > 0:  # Skip for first window
+        # Monitor memory between windows
+        if i > 0:
             current_memory_mb = process.memory_info().rss / 1024 / 1024
-            memory_increase_mb = current_memory_mb - start_memory_mb
-            
-            logger.info(f"📊 Memory Status:")
-            logger.info(f"  Current: {current_memory_mb:.1f}MB (+{memory_increase_mb:+.1f}MB)")
-            logger.info(f"  Available: {psutil.virtual_memory().available / (1024**3):.1f}GB")
-            
-            # Check for memory issues
             if current_memory_mb > config_memory_gb * 1024 * 0.8:
-                logger.warning(f"⚠️  High memory usage: {current_memory_mb:.1f}MB")
+                logger.warning(f"High memory: {current_memory_mb:.0f}MB")
                 import gc
                 gc.collect()
-                after_gc_mb = process.memory_info().rss / 1024 / 1024
-                logger.info(f"  After garbage collection: {after_gc_mb:.1f}MB")
         try:
             result = simulate_ground_motion_for_window(
                 window_file=window_file,
@@ -1247,28 +1170,11 @@ def run_regional_batch_simulation(
             logger.info(f"⏭️  Continuing with remaining windows...")
             continue
 
-    # ========== FIXED: MULTI-WINDOW ANALYSIS ==========
-    logger.info(f"\n===== CHECKING MULTI-WINDOW ANALYSIS CONDITIONS =====")
-    logger.info(f"Successful windows: {successful_windows}")
-    logger.info(f"Windows results collected: {len(all_windows_results)}")
-    
-    # NEW: Check if this is a single window job (parallel execution)
-    # Skip multi-window analysis for individual parallel jobs
+    # Multi-window analysis check
     if window_pattern != "*.csv" and "*window_*" in window_pattern:
-        logger.info(f"🔄 Individual window job detected (pattern: {window_pattern})")
-        logger.info(f"⏭️  Skipping multi-window analysis - will be run after all jobs complete")
-        logger.info(f"💡 Use run_multiwindow.py to run multi-window analysis after all jobs finish")
-    
+        logger.info(f"Individual window job - run multi-window analysis separately after all jobs complete")
     elif successful_windows > 1:
-        logger.info(f"✅ Multiple windows detected, but SKIPPING multi-window analysis")
-        logger.info(f"💡 This prevents memory issues and conflicts with dedicated multi-window tools")
-        logger.info(f"💡 Run multi-window analysis separately using:")
-        logger.info(f"   python run_multiwindow.py")
-        logger.info(f"   or use the dedicated multi_window_analysis.py module")
-    
-    else:
-        logger.info(f"⚠️  Single window processed - multi-window analysis not applicable")
-        logger.info(f"   Current: {successful_windows} successful, {failed_windows} failed")
+        logger.info(f"Multiple windows processed. Run multi-window analysis separately with run_multiwindow.py")
         
     # ========== NEW: GENERATE REGIONAL SUMMARY VISUALIZATIONS ==========
     if successful_windows > 0:
@@ -1296,34 +1202,20 @@ def run_regional_batch_simulation(
             logger.warning(f"Error generating regional summary: {e}")
     
     # Final summary
-    logger.info(f"\n" + "="*80)
-    logger.info(f"BATCH SIMULATION COMPLETED FOR REGION: {region_name.upper()}")
-    logger.info(f"="*80)
-    logger.info(f"Successfully processed: {successful_windows} windows")
-    logger.info(f"Failed: {failed_windows} windows")
-    logger.info(f"Success rate: {(successful_windows/(successful_windows+failed_windows))*100:.1f}%")
-    logger.info(f"Results saved to: {mode_output_dir}")
-    logger.info(f"="*80)
+    logger.info(f"\n{'='*80}")
+    logger.info(f"BATCH COMPLETE: {region_name.upper()} - {successful_windows} succeeded, {failed_windows} failed "
+               f"({(successful_windows/(successful_windows+failed_windows))*100:.0f}%)")
+    logger.info(f"Results: {mode_output_dir}")
+    logger.info(f"{'='*80}")
 
-    # Add multi-window info to summary
-    if successful_windows > 1:
-        logger.info(f"Multi-window comparisons: {mode_output_dir}/visualizations/multi_window_comparisons")
-    
-    logger.info(f"="*80)
-
-    # FIXED: Final memory summary with proper error handling
-    logger.info(f"\n🧠 FINAL MEMORY SUMMARY")
+    # Final memory summary
     try:
         if memory_manager:
             memory_manager.log_memory_summary()
         else:
-            runtime = time.time() - start_time
-            logger.info(f"⏱️  Runtime: {runtime/60:.1f} minutes")
-            logger.info(f"🔧 Memory management was disabled")
+            logger.info(f"Runtime: {(time.time() - start_time)/60:.1f} minutes")
     except Exception as e:
-        logger.warning(f"⚠️  Could not generate memory summary: {e}")
-    finally:
-        logger.info(f"✅ Batch simulation completed")
+        logger.warning(f"Could not generate memory summary: {e}")
 
 def generate_regional_summary_report(region_name: str, mode: str, windows_results: Dict, output_dir: str, config: Dict):
     """
@@ -1419,21 +1311,6 @@ if __name__ == "__main__":
         
         args = parser.parse_args()
         
-        # Load config
-        try:
-            config = load_config(args.config_file)
-            logger.info(f"✅ Loaded configuration from {args.config_file}")
-        except Exception as e:
-            logger.error(f"❌ Failed to load configuration: {e}")
-            sys.exit(1)
-        
-        run_regional_batch_simulation(
-            region_name=args.region,
-            windows_dir=args.windows_dir,
-            output_dir=args.output_dir,
-            config=config,
-            window_pattern=args.window_pattern
-        )     
         # Load config
         try:
             config = load_config(args.config_file)

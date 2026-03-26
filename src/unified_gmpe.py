@@ -328,18 +328,59 @@ def log_a(magnitude: float,
         - For deterministic: use single model
         - PyGMM handles all parameter calculations automatically
     """
-    router = _get_router()
     
-    return router.calculate(
-        magnitude=magnitude,
-        distance=distance,
-        vs30=vs30,
-        model=model,
-        period=period,
-        use_ensemble=use_ensemble,
-        mechanism=mechanism,
-        **kwargs
-    )
+    # ========================================================================
+    # ROUTE 1: OpenQuake (Official USGS Implementation)
+    # ========================================================================
+    
+    use_openquake = kwargs.pop('use_openquake', False)
+    
+    if use_openquake:
+        try:
+            from src.openquake_adapter import (
+                calculate_ground_motion, 
+                calculate_ensemble
+            )
+            
+            logger.debug(f"Using OpenQuake for {model}")
+            
+            if use_ensemble:
+                return calculate_ensemble(
+                    magnitude, distance, vs30,
+                    period=period,
+                    mechanism=mechanism,
+                    **kwargs
+                )
+            else:
+                return calculate_ground_motion(
+                    magnitude, distance, vs30,
+                    model=model,
+                    period=period,
+                    mechanism=mechanism,
+                    **kwargs
+                )
+                
+        except ImportError as e:
+            logger.warning(f"OpenQuake not available: {e}")
+            logger.warning("Falling back to PyGMM")
+            use_openquake = False
+        except Exception as e:
+            logger.error(f"OpenQuake calculation failed: {e}")
+            raise
+
+    if not use_openquake: 
+        router = _get_router()
+        
+        return router.calculate(
+            magnitude=magnitude,
+            distance=distance,
+            vs30=vs30,
+            model=model,
+            period=period,
+            use_ensemble=use_ensemble,
+            mechanism=mechanism,
+            **kwargs
+        )
 
 
 # ============================================================================

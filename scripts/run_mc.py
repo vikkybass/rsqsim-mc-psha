@@ -418,10 +418,17 @@ def load_config_for_region(region_name: str, mode: str = "sequential") -> Dict:
         if hasattr(config_module, 'load_config_for_mode'):
             return config_module.load_config_for_mode(mode)
         elif hasattr(config_module, 'load_config'):
-            config = config_module.load_config()
-            # If mode is random, try to switch it
-            if mode == "random" and hasattr(config_module, 'switch_to_random_mode'):
-                config = config_module.switch_to_random_mode(config)
+            # CRITICAL FIX: Pass the mode parameter to load_config()
+            import inspect
+            sig = inspect.signature(config_module.load_config)
+            if 'mode' in sig.parameters:
+                # Config accepts mode parameter
+                config = config_module.load_config(mode=mode)
+                logging.info(f"✅ Loaded config with mode parameter: {mode}")
+            else:
+                # Old-style config without mode parameter
+                config = config_module.load_config()
+                logging.warning(f"⚠️ Config doesn't accept mode parameter, using default")
             return config
         else:
             raise AttributeError(f"No load_config function found in {config_module_name}")

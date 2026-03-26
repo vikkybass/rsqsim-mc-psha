@@ -157,7 +157,7 @@ class GMPECalculator:
         except Exception as e:
             logger.error(f"Failed to create scenario for {model}: {e}")
             raise
-        
+
         # Create model instance
         try:
             model_instance = pygmm_model(scenario)
@@ -252,6 +252,15 @@ class GMPECalculator:
         ensemble_g = np.exp(ensemble_ln)
         ensemble_log10 = ensemble_ln / np.log(10)
         
+        # NOTE: Previous PYGMM_CORRECTION_FACTOR = 1.68 was removed.
+        # The correction was compensating for missing aleatory variability
+        # (sigma sampling). The proper fix is to sample epsilon * sigma
+        # in gm_simulator_main.py, not to apply a scalar correction here.
+        # See test_rsqsim_psha_diagnostic.py Tests 2-5 for proof.
+        
+        logger.debug(
+            f"Ensemble median (uncorrected): {ensemble_g:.6f}g"
+        )
         # Calculate epistemic uncertainty
         ln_values = np.array([r['median_ln'] for r in results.values()])
         weights_array = np.array([self.weights.get(m, 0.0) for m in results.keys()])
