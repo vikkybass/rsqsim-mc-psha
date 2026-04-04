@@ -11,8 +11,8 @@ long_description = (this_directory / "README.md").read_text()
 setup(
     name="rsqsim-mc-psha",
     version="0.1.0",
-    author="Victor Elendu",
-    author_email="your.email@bc.edu",
+    author="Victor Olawoyin",
+    author_email="olawoyiv@bc.edu",
     description="Monte Carlo Probabilistic Seismic Hazard Assessment using RSQSim catalogs",
     long_description=long_description,
     long_description_content_type="text/markdown",
