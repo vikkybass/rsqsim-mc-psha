@@ -16,7 +16,7 @@ setup(
     description="Monte Carlo Probabilistic Seismic Hazard Assessment using RSQSim catalogs",
     long_description=long_description,
     long_description_content_type="text/markdown",
-    url="https://github.com/YOUR_USERNAME/rsqsim_mc_psha",
+    url="https://github.com/vikkybass/rsqsim_mc_psha",
     packages=find_packages(where="src"),
     package_dir={"": "src"},
     classifiers=[
