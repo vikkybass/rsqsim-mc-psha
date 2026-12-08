@@ -1,5 +1,6 @@
 # RSQSim Monte Carlo Probabilistic Seismic Hazard Assessment
 
+[![DOI](https://zenodo.org/badge/github/1130580081.svg)](https://doi.org/10.5281/zenodo.24960983)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 

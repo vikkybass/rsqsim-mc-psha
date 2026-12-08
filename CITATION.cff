@@ -5,6 +5,7 @@ version: 1.0.0
 date-released: 2026-12-07
 license: MIT
 repository-code: "https://github.com/vikkybass/rsqsim-mc-psha"
+doi: 10.5281/zenodo.24960983
 authors:
   - family-names: Olawoyin
     given-names: Victor T.
