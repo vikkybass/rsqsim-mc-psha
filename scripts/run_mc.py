@@ -22,7 +22,7 @@ import importlib.util
 
 # Set up basic logging immediately to prevent UnboundLocalError
 logging.basicConfig(
-    level=logging.INFO,
+    level=logging.ERROR,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 # Add project root to Python path
@@ -55,7 +55,8 @@ def setup_main_logging(log_level: str = "INFO", log_file: str = None):
     logging.basicConfig(
         level=numeric_level,
         handlers=handlers,
-        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+        force=True
     )
     
     return logging.getLogger(__name__)
@@ -308,7 +309,7 @@ def run_batch_simulation(args) -> None:
         config = load_config_from_file(args.config)
         logger.info(f"Loaded custom config: {args.config}")
     else:
-        config = load_config_for_region(args.region, args.mode)
+        config = load_config_for_region(args.region, args.mode, args.imt)
         logger.info(f"Loaded default config for region: {args.region}")
     
     # Setup logging
@@ -380,6 +381,14 @@ def run_batch_simulation(args) -> None:
         # FIXED: Use the correct output directory from config
         output_dir = config['paths']['output_dir']
         logger.info(f"Output directory: {output_dir}")
+
+        # Override IMT from command line if provided
+        if hasattr(args, 'imt') and args.imt:
+            config['gmpe']['imt'] = args.imt
+            if args.imt.upper() == 'PGA':
+                config['gmpe']['period'] = 0.01
+            elif args.imt.startswith('SA(') and args.imt.endswith(')'):
+                config['gmpe']['period'] = float(args.imt[3:-1])
         
         # Run the simulation
         logger.info("Starting batch simulation...")
@@ -408,7 +417,7 @@ def run_batch_simulation(args) -> None:
 
 
 
-def load_config_for_region(region_name: str, mode: str = "sequential") -> Dict:
+def load_config_for_region(region_name: str, mode: str = "sequential", imt: str = "PGA") -> Dict:
     """Auto-load config based on region name and mode"""
     try:
         config_module_name = f"configs.{region_name}_config"
@@ -422,16 +431,15 @@ def load_config_for_region(region_name: str, mode: str = "sequential") -> Dict:
             import inspect
             sig = inspect.signature(config_module.load_config)
             if 'mode' in sig.parameters:
-                # Config accepts mode parameter
-                config = config_module.load_config(mode=mode)
-                logging.info(f"✅ Loaded config with mode parameter: {mode}")
+                if 'imt' in sig.parameters:
+                    config = config_module.load_config(mode=mode, imt=imt)
+                else:
+                    config = config_module.load_config(mode=mode)
+                logging.info(f"✅ Loaded config with mode={mode}, imt={imt}")
             else:
-                # Old-style config without mode parameter
                 config = config_module.load_config()
                 logging.warning(f"⚠️ Config doesn't accept mode parameter, using default")
             return config
-        else:
-            raise AttributeError(f"No load_config function found in {config_module_name}")
             
     except ImportError:
         print(f"⚠️  No config for region '{region_name}', using base config")
@@ -501,6 +509,12 @@ Examples:
         "--validate-only",
         action="store_true", 
         help="Only validate setup without running simulation"
+    )
+
+    parser.add_argument(
+        "--imt",
+        default="PGA",
+        help="Intensity measure type: PGA, SA(0.2), SA(1.0)"
     )
     
     args = parser.parse_args()

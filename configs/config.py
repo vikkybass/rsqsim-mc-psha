@@ -50,7 +50,10 @@ GMPE_CONFIG = {
     
     # RSQSim simulation settings (from your working Mid_config.py)
     "simulation": {
-        "synduration": 50000,        # Duration in years (UPDATED to match your time windows)
+        # Window length in years, and the divisor for annual exceedance rates.
+        # 714,033.8-yr catalog / 14 non-overlapping windows. Was 50000, which
+        # tiled only 700,000 yr and discarded the 14-kyr tail.
+        "synduration": 51002.42,
         "seed": 42,                  # Random seed
         "gm_thresholds": [-3, -2, -1, 0, 1],  # Ground motion thresholds (log10 values)
         
@@ -183,9 +186,22 @@ GMPE_CONFIG = {
         "log_calculation_details": False       # Log detailed calculation information
     },
     
+    # Hazard-curve construction. 'fixed_grid' evaluates every site and window on
+    # the same intensity-measure levels, the way USGS NSHM and OpenQuake do.
+    # The older 'c_style' / 'high_res' paths set the top of the grid from each
+    # site's own max ground motion, which made the 475/975/2475-yr values depend
+    # on interpolation scheme at the 4-5% level (up to 9.4%). See
+    # Results/write_up/chapter_1/post_exam_plan.md section 3.
+    "hazard_calculation": {
+        "method": "fixed_grid",
+        "grid_min_g": 0.005,
+        "grid_max_g": 5.0,
+        "grid_points": 100
+    },
+
     "output_settings": {
         "full_output": False,
-        "min_ground_motion": 0.05,  
+        "min_ground_motion": 0.05,
         "probability_type": "non_exceedance",
         "probabilities": [[50, 0.98], [50, 0.95], [50, 0.90]],
         "plot_hazard_curves": False,
@@ -252,6 +268,10 @@ def load_config():
         "synduration": config["simulation"]["synduration"],
         "seed": config["simulation"]["seed"],
         "gm_thresholds": config["simulation"]["gm_thresholds"],
+        # Region configs merge this flattened dict shallowly
+        # (final_config = {**base_config, **region_config}), so anything not
+        # listed here never reaches the pipeline.
+        "hazard_calculation": config["hazard_calculation"],
         "site_defaults": config["site_defaults"]
     }
 

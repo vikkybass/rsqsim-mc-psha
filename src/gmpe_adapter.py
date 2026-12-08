@@ -48,6 +48,11 @@ class RSQSimEvent:
     cent_depth: float  # km
     upper_depth: float  # km
     lower_depth: float  # km
+    # 2026-11-04: per-event NGA-West2 mechanism ('strike-slip'/'reverse'/'normal') from the
+    # moment-weighted rake of the slipped patches (window CSV column 'GMM Mechanism').
+    # None -> the adapter's config default, so old window CSVs still run unchanged.
+    gmm_mechanism: Optional[str] = None
+    mean_rake: Optional[float] = None
     
     @classmethod
     def from_csv_row(cls, row: pd.Series) -> 'RSQSimEvent':
@@ -68,7 +73,11 @@ class RSQSimEvent:
             cent_lon=float(row['Centroid Longitude']),
             cent_depth=float(row['Centroid Depth (km)']),
             upper_depth=float(row['Upper Depth (km)']),
-            lower_depth=float(row['Lower Depth (km)'])
+            lower_depth=float(row['Lower Depth (km)']),
+            gmm_mechanism=(str(row['GMM Mechanism'])
+                           if 'GMM Mechanism' in row.index and pd.notna(row['GMM Mechanism']) else None),
+            mean_rake=(float(row['Mean Rake (deg)'])
+                       if 'Mean Rake (deg)' in row.index and pd.notna(row['Mean Rake (deg)']) else None),
         )
     
     def get_vertical_extent(self) -> float:
@@ -275,7 +284,7 @@ class RSQSimGMPEAdapter:
             vs30 = self.default_vs30
         
         if mechanism is None:
-            mechanism = self.default_mechanism
+            mechanism = getattr(event, 'gmm_mechanism', None) or self.default_mechanism
         
         # ========================================================
         # FIX #5: Proper distance calculations

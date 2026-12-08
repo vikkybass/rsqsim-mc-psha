@@ -19,12 +19,12 @@ SCHEDULER="slurm"
 DEFAULT_NODES=1
 DEFAULT_CORES_PER_NODE=48
 DEFAULT_MEMORY="128GB"
-DEFAULT_WALLTIME="5:00:00"
-DEFAULT_QUEUE="short"
+DEFAULT_WALLTIME="2:00:00"
+DEFAULT_QUEUE="medium"
 
 # BC Cluster specific settings
 PROJECT_ACCOUNT="ebelseismo"
-CLUSTER_EMAIL="olawoyiv@bc.edu"
+CLUSTER_EMAIL="${RSQSIM_MAIL_USER:-your_email@example.edu}"  # set RSQSIM_MAIL_USER on the cluster
 
 # Storage paths
 RSQSIM_HOME_BASE="rsqsim_mc"
@@ -54,13 +54,14 @@ Options:
   --email EMAIL   Email for notifications (default: $CLUSTER_EMAIL)
   --dry-run       Show job script without submitting
   --create-dirs   Create folder structure before job submission
-  --pattern FILE  File pattern to match window files  
+  --imt IMT       Intensity measure type: pga | sa0p2 | sa1p0 (default: pga)
+  --pattern FILE  File pattern to match window files
   --help          Show this help message
 
 Examples:
   $0 san_francisco sequential
   $0 san_francisco random --config configs/custom_config.py
-  $0 san_francisco sequential --pattern "los_angeles_seq_window_0001.csv"
+  $0 full_california sequential --imt sa0p2 --pattern "window_0001.csv"
   $0 san_francisco sequential --create-dirs --dry-run
 EOF
 }
@@ -72,9 +73,19 @@ log_message() {
 create_folder_structure() {
     local region=$1
     local mode=$2
-    
-    log_message "Creating folder structure for $region/$mode..."
-    
+    local imt_label=${3:-pga}
+
+    log_message "Creating folder structure for $region/$mode (IMT=$imt_label)..."
+
+    # Map short label to full IMT string
+    local imt_full
+    case "$imt_label" in
+        pga)   imt_full="PGA"     ;;
+        sa0p2) imt_full="SA(0.2)" ;;
+        sa1p0) imt_full="SA(1.0)" ;;
+        *)     imt_full="PGA"     ;;
+    esac
+
     # Try to find the create_folders script
     local create_script=""
     local possible_locations=(
@@ -83,36 +94,39 @@ create_folder_structure() {
         "$(dirname "$0")/create_rsqsim_folders.py"
         "./create_rsqsim_folders.py"
     )
-    
+
     for location in "${possible_locations[@]}"; do
         if [[ -f "$location" ]]; then
             create_script="$location"
             break
         fi
     done
-    
+
     if [[ -z "$create_script" ]]; then
         log_message "⚠️  create_rsqsim_folders.py not found, creating directories manually..."
-        
-        # CONFIG-DRIVEN: Extract paths from the Python config instead of hardcoding
         log_message "Extracting paths from Python config for $region..."
-        
+
         local config_paths
         config_paths=$(python -c "
-import sys, os
+import sys, os, inspect
 sys.path.insert(0, '$PROJECT_ROOT')
 os.environ.setdefault('RSQSIM_WORK_DIR', '$RSQSIM_WORK_BASE/$USER/rsqsim_data')
 
 try:
     from configs.${region}_config import generate_paths
-    paths = generate_paths('${mode}')
+    sig = inspect.signature(generate_paths)
+    if 'imt' in sig.parameters:
+        paths = generate_paths('${mode}', imt='${imt_full}')
+    else:
+        paths = generate_paths('${mode}')
     for key, value in paths.items():
-        print(f'{key}={value}')
+        safe = str(value).replace('(','').replace(')','')
+        print(f'{key}={safe}')
 except Exception as e:
     print(f'ERROR={e}', file=sys.stderr)
     sys.exit(1)
 " 2>&1)
-        
+
         if [ $? -ne 0 ]; then
             log_message "⚠️  Could not extract paths from config, using fallback structure"
             local base_output="$RSQSIM_WORK_BASE/$USER/rsqsim_data/output"
@@ -125,7 +139,6 @@ except Exception as e:
                 "$base_output/$region/$mode/visualizations/plots"
                 "$base_output/$region/$mode/visualizations/gis"
             )
-            
             for dir in "${dirs_to_create[@]}"; do
                 if mkdir -p "$dir" 2>/dev/null; then
                     echo "✅ Created: $dir"
@@ -134,7 +147,6 @@ except Exception as e:
                 fi
             done
         else
-            # Parse config paths and create all directories
             echo "$config_paths" | while IFS='=' read -r key value; do
                 if [[ -n "$value" && "$value" != "ERROR"* ]]; then
                     if mkdir -p "$value" 2>/dev/null; then
@@ -148,7 +160,6 @@ except Exception as e:
     else
         log_message "✅ Found create_folders script at: $create_script"
         python "$create_script" "$region" "$mode"
-        
         if [[ $? -eq 0 ]]; then
             log_message "✅ Folder structure created successfully"
         else
@@ -160,77 +171,96 @@ except Exception as e:
 
 # =============================================================================
 # CONFIG-DRIVEN: Extract all paths from the Python region config
+# FIX: Now passes IMT so paths are IMT-specific and parenthesis-free
 # =============================================================================
 extract_config_paths() {
     local region=$1
     local mode=$2
     local project_root=$3
-    
-    log_message "📋 Extracting paths from configs.${region}_config for mode=${mode}..." >&2
-    
-    # Extract paths as shell-sourceable variables
+    local imt_label=${4:-pga}
+
+    # Map short label to full IMT string
+    local imt_full
+    case "$imt_label" in
+        pga)   imt_full="PGA"     ;;
+        sa0p2) imt_full="SA(0.2)" ;;
+        sa1p0) imt_full="SA(1.0)" ;;
+        *)     imt_full="PGA"     ;;
+    esac
+
+    log_message "📋 Extracting paths from configs.${region}_config (mode=${mode}, IMT=${imt_full})..." >&2
+
     python -c "
-import sys, os, json
+import sys, os, inspect
 sys.path.insert(0, '${project_root}')
 os.environ.setdefault('RSQSIM_WORK_DIR', '${RSQSIM_WORK_BASE}/${USER}/rsqsim_data')
 
 try:
     from configs.${region}_config import generate_paths
-    paths = generate_paths('${mode}')
-    
-    # Output as shell variable assignments
+    sig = inspect.signature(generate_paths)
+    if 'imt' in sig.parameters:
+        paths = generate_paths('${mode}', imt='${imt_full}')
+    else:
+        paths = generate_paths('${mode}')
+
     for key, value in paths.items():
-        # Convert key to uppercase for shell convention
         shell_key = 'CONFIG_' + key.upper()
-        print(f'{shell_key}=\"{value}\"')
-    
-    # Signal success
+        # Strip parentheses so eval/heredoc never sees SA(0.2) in a path
+        safe_value = str(value).replace('(','').replace(')','')
+        print(f'{shell_key}=\"{safe_value}\"')
+
     print('CONFIG_EXTRACT_OK=\"true\"')
 except Exception as e:
     print(f'CONFIG_EXTRACT_OK=\"false\"', file=sys.stdout)
     print(f'CONFIG_EXTRACT_ERROR=\"{e}\"', file=sys.stdout)
-    sys.exit(0)  # Don't fail - let the shell script handle fallback
+    sys.exit(0)
 "
 }
 
-# FIXED: Updated function signature to accept pattern parameter
+# =============================================================================
+# Generate the SLURM job script body
+# =============================================================================
 generate_slurm_script() {
     local region=$1
     local mode=$2
     local config_file=$3
+    local imt_label=${4:-pga}
     local job_name="${region}_${mode}_gm_sim"
-    
-    # =========================================================================
-    # CONFIG-DRIVEN: Get paths from Python config for use in SLURM script
-    # =========================================================================
+
+    # Map short label to full IMT string (used inside the generated script)
+    local imt_full
+    case "$imt_label" in
+        pga)   imt_full="PGA"     ;;
+        sa0p2) imt_full="SA(0.2)" ;;
+        sa1p0) imt_full="SA(1.0)" ;;
+        *)     imt_full="PGA"     ;;
+    esac
+
+    # -------------------------------------------------------------------------
+    # Extract config paths at generation time for #SBATCH directives
+    # -------------------------------------------------------------------------
     local config_output_dir=""
     local config_log_dir=""
     local config_windows_dir=""
-    
+
     local extracted
-    extracted=$(extract_config_paths "$region" "$mode" "$PROJECT_ROOT" 2>/dev/null)
-    
+    extracted=$(extract_config_paths "$region" "$mode" "$PROJECT_ROOT" "$imt_label" 2>/dev/null)
+
     if echo "$extracted" | grep -q 'CONFIG_EXTRACT_OK="true"'; then
         config_output_dir=$(echo "$extracted" | grep '^CONFIG_OUTPUT_DIR=' | cut -d'"' -f2)
-        config_log_dir=$(echo "$extracted" | grep '^CONFIG_LOG_DIR=' | cut -d'"' -f2)
-        config_windows_dir=$(echo "$extracted" | grep '^CONFIG_WINDOWS_DIR=' | cut -d'"' -f2)
+        config_log_dir=$(echo "$extracted"    | grep '^CONFIG_LOG_DIR='    | cut -d'"' -f2)
+        config_windows_dir=$(echo "$extracted"| grep '^CONFIG_WINDOWS_DIR='| cut -d'"' -f2)
         log_message "✅ Config paths extracted:" >&2
         log_message "   Output:  $config_output_dir" >&2
-        log_message "   Logs:    $config_log_dir" >&2
+        log_message "   Logs:    $config_log_dir"    >&2
         log_message "   Windows: $config_windows_dir" >&2
     else
         log_message "⚠️  Could not extract config paths, will use fallback" >&2
-        config_output_dir=""
-        config_log_dir=""
-        config_windows_dir=""
     fi
-    
-    # Use config paths for log output, with fallback
+
     local output_dir="${config_log_dir:-$PROJECT_ROOT/logs/$region/$mode}"
-    
-    # Create logs directory
     mkdir -p "$output_dir"
-    
+
     cat << EOF
 #!/bin/bash
 #SBATCH --job-name=$job_name
@@ -254,14 +284,15 @@ echo "Running on nodes: \$SLURM_NODELIST"
 echo "Number of cores: \$SLURM_NTASKS"
 echo "Region: $region"
 echo "Mode: $mode"
+echo "IMT: $imt_full"
 echo "Pattern: ${PATTERN:-"default"}"
 echo "Working directory: \$(pwd)"
 echo
 
-# MINIMAL FIX: Only fix the conda detection syntax error
+# =============================================================================
+# Conda setup
+# =============================================================================
 echo "=== Setting up conda environment ==="
-
-# Simple conda detection without syntax errors
 CONDA_FOUND=false
 
 if [ -f "\$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
@@ -288,11 +319,9 @@ fi
 
 if [ "\$CONDA_FOUND" = false ]; then
     echo "❌ ERROR: Could not find conda installation"
-    echo "Please check that conda is installed and accessible"
     exit 1
 fi
 
-# Activate the rsqsim-python-tools environment
 echo "Activating rsqsim-python-tools environment..."
 conda activate rsqsim-python-tools
 
@@ -300,27 +329,21 @@ if [ \$? -eq 0 ]; then
     echo "✅ Successfully activated rsqsim-python-tools environment"
 else
     echo "❌ ERROR: Failed to activate rsqsim-python-tools environment"
-    echo "Available environments:"
     conda env list
     exit 1
 fi
 
-# Verify the environment is working
 echo "=== Environment Verification ==="
 echo "Conda environment: \$CONDA_DEFAULT_ENV"
 echo "Python executable: \$(which python)"
 echo "Python version: \$(python --version)"
 
-# Test critical imports to make sure everything works
 echo "Testing critical package imports..."
 python -c "
 import sys
 print(f'Python path: {sys.executable}')
-
-# Test all critical packages
 critical_packages = ['pandas', 'numpy', 'scipy', 'geopy', 'matplotlib']
 all_good = True
-
 for package in critical_packages:
     try:
         module = __import__(package)
@@ -329,7 +352,6 @@ for package in critical_packages:
     except ImportError as e:
         print(f'❌ {package}: FAILED - {e}')
         all_good = False
-
 if all_good:
     print('🎉 All critical packages are working!')
 else:
@@ -339,7 +361,6 @@ else:
 
 if [ \$? -ne 0 ]; then
     echo "❌ Package import test failed"
-    echo "Environment details:"
     conda list | head -20
     exit 1
 fi
@@ -348,17 +369,18 @@ echo "✅ Environment verification passed"
 echo
 
 unset SLURM_MEM_PER_CPU
-unset SLURM_MEM_PER_GPU  
+unset SLURM_MEM_PER_GPU
 unset SLURM_MEM_PER_NODE
 
-# FIXED: Set storage directories with proper environment variables
+# =============================================================================
+# Storage configuration
+# =============================================================================
 export RSQSIM_PROJECT_ROOT="$PROJECT_ROOT"
 export RSQSIM_HOME="\$HOME/$RSQSIM_HOME_BASE"
 export RSQSIM_WORK_DIR="$RSQSIM_WORK_BASE/\$USER/rsqsim_data"
 export RSQSIM_PROJECT_DIR="$RSQSIM_PROJECT_BASE/\$USER"
 export TMPDIR="$RSQSIM_WORK_BASE/\$USER/tmp"
 
-# Set processing environment
 export OMP_NUM_THREADS=\$SLURM_CPUS_PER_TASK
 export PYTHONPATH="\$RSQSIM_PROJECT_ROOT:\$PYTHONPATH"
 
@@ -369,40 +391,46 @@ echo "  Project (long): \$RSQSIM_PROJECT_DIR"
 echo "  Temp:           \$TMPDIR"
 echo
 
-# Create base directory structure (always needed)
-echo "Creating base directory structure..."
 mkdir -p "\$RSQSIM_WORK_DIR"/{data,logs}
 mkdir -p "\$RSQSIM_PROJECT_DIR"/{rsqsim_results,rsqsim_archive}
 mkdir -p "\$TMPDIR"
 
 # =============================================================================
-# CONFIG-DRIVEN: Extract paths from Python config (single source of truth)
+# CONFIG-DRIVEN: Extract paths from Python config
+# FIX: Uses while-read instead of eval to avoid parenthesis bash errors
 # =============================================================================
 echo "=== Extracting Paths from Python Config ==="
-echo "Reading paths from configs.${region}_config for mode=${mode}..."
+echo "Reading paths from configs.${region}_config (mode=${mode}, IMT=$imt_full)..."
 
-# Extract all paths from the region config into shell variables
-eval \$(python -c "
-import sys, os
+CONFIG_OUTPUT=$(python -c "
+import sys, os, inspect
 sys.path.insert(0, '\$RSQSIM_PROJECT_ROOT')
 os.environ.setdefault('RSQSIM_WORK_DIR', '\$RSQSIM_WORK_DIR')
 
 try:
     from configs.${region}_config import generate_paths
-    paths = generate_paths('${mode}')
-    
+    sig = inspect.signature(generate_paths)
+    if 'imt' in sig.parameters:
+        paths = generate_paths('${mode}', imt='$imt_full')
+    else:
+        paths = generate_paths('${mode}')
+
     for key, value in paths.items():
         shell_key = 'CONFIG_' + key.upper()
-        print(f'{shell_key}=\"{value}\"')
-    
+        safe_value = str(value).replace('(','').replace(')','')
+        print(f'{shell_key}={safe_value}')
+
     print('CONFIG_LOADED=true')
-    print(f'# Successfully loaded {len(paths)} paths from config')
 except Exception as e:
-    print(f'CONFIG_LOADED=false')
+    print('CONFIG_LOADED=false')
     print(f'# ERROR: {e}', file=sys.stderr)
 ")
 
-# Verify config was loaded
+# FIX: Use while-read instead of eval — safe against parentheses in paths
+while IFS='=' read -r key value; do
+    [[ "\$key" =~ ^CONFIG_ ]] && export "\$key=\$value"
+done <<< "\$CONFIG_OUTPUT"
+
 if [ "\$CONFIG_LOADED" = "true" ]; then
     echo "✅ Config paths loaded successfully:"
     echo "   Output dir:  \$CONFIG_OUTPUT_DIR"
@@ -426,9 +454,9 @@ else
 fi
 
 # =============================================================================
-# Create the complete output folder structure FROM CONFIG
+# Create output folder structure
 # =============================================================================
-echo "=== Creating Output Folder Structure (from config) ==="
+echo "=== Creating Output Folder Structure ==="
 
 CONFIG_DIRS=(
     "\$CONFIG_OUTPUT_DIR"
@@ -452,40 +480,29 @@ done
 echo "✅ Complete folder structure created successfully"
 
 # =============================================================================
-# CONFIG-DRIVEN SYMLINKS: Link scratch directories into home for easy access
+# Symlinks
 # =============================================================================
 echo "=== Creating Symlinks to Home Directory ==="
 
-# Always symlink data
 if [ -d "\$RSQSIM_WORK_DIR/data" ] && [ ! -L "\$RSQSIM_HOME/data" ]; then
-    echo "Creating data symlink..."
     ln -sf "\$RSQSIM_WORK_DIR/data" "\$RSQSIM_HOME/data"
 fi
 
-# Config-driven: Use Python to extract the top-level folder names and create symlinks
-# This avoids tricky bash parameter substitution inside heredocs
 python -c "
 import os
 from pathlib import Path
 
 work_dir = '\$RSQSIM_WORK_DIR'
 home_dir = '\$RSQSIM_HOME'
-
-# Config paths to symlink
 config_paths = ['\$CONFIG_OUTPUT_DIR', '\$CONFIG_LOG_DIR']
 
 for config_path in config_paths:
     if not config_path or not config_path.startswith(work_dir):
         continue
-    
-    # Extract the first directory component after RSQSIM_WORK_DIR
-    # e.g., /scratch/user/rsqsim_data/output_100kyr/los_angeles/seq -> output_100kyr
     rel = os.path.relpath(config_path, work_dir)
     top_dir = rel.split(os.sep)[0]
-    
     scratch_target = os.path.join(work_dir, top_dir)
     home_link = os.path.join(home_dir, top_dir)
-    
     if os.path.isdir(scratch_target):
         if os.path.islink(home_link):
             current_target = os.readlink(home_link)
@@ -496,7 +513,7 @@ for config_path in config_paths:
                 os.symlink(scratch_target, home_link)
                 print(f'🔄 Updated symlink: {home_link} -> {scratch_target}')
         elif os.path.exists(home_link):
-            print(f'⚠️  Skipping {home_link}: real directory exists (not a symlink)')
+            print(f'⚠️  Skipping {home_link}: real directory exists')
         else:
             os.makedirs(os.path.dirname(home_link), exist_ok=True)
             os.symlink(scratch_target, home_link)
@@ -507,27 +524,23 @@ for config_path in config_paths:
 
 echo "✅ Symlinks configured"
 
-# Change to project directory
 cd "\$RSQSIM_PROJECT_ROOT"
 
 # =============================================================================
-# Verify folder structure using CONFIG paths
+# Verify folder structure
 # =============================================================================
 echo "=== Verifying Folder Structure ==="
 python -c "
 import os
-
-# These come from the config extraction above
 config_dirs = {
-    'output_dir': '\$CONFIG_OUTPUT_DIR',
-    'log_dir': '\$CONFIG_LOG_DIR',
-    'viz_dir': '\$CONFIG_VIZ_DIR',
-    'maps_dir': '\$CONFIG_MAPS_DIR',
-    'plots_dir': '\$CONFIG_PLOTS_DIR',
-    'gis_dir': '\$CONFIG_GIS_DIR',
-    'regional_summary_dir': '\$CONFIG_REGIONAL_SUMMARY_DIR'
+    'output_dir':          '\$CONFIG_OUTPUT_DIR',
+    'log_dir':             '\$CONFIG_LOG_DIR',
+    'viz_dir':             '\$CONFIG_VIZ_DIR',
+    'maps_dir':            '\$CONFIG_MAPS_DIR',
+    'plots_dir':           '\$CONFIG_PLOTS_DIR',
+    'gis_dir':             '\$CONFIG_GIS_DIR',
+    'regional_summary_dir':'\$CONFIG_REGIONAL_SUMMARY_DIR'
 }
-
 print('Checking config-driven directories:')
 all_exist = True
 for key, dir_path in config_dirs.items():
@@ -536,7 +549,6 @@ for key, dir_path in config_dirs.items():
     else:
         print(f'❌ {key}: {dir_path}')
         all_exist = False
-
 if all_exist:
     print('🎉 All config directories exist!')
 else:
@@ -552,16 +564,16 @@ fi
 
 echo "✅ Folder structure verification passed"
 
-# Final verification before running simulation
+# =============================================================================
+# Pre-flight check
+# =============================================================================
 echo "=== Final Pre-flight Check ==="
 echo "Current directory: \$(pwd)"
 echo "Conda environment: \$CONDA_DEFAULT_ENV"
 echo "Python executable: \$(which python)"
 
-# Check if main script exists
 if [ ! -f "scripts/run_mc.py" ]; then
     echo "❌ Main script not found: scripts/run_mc.py"
-    echo "Current directory contents:"
     ls -la
     exit 1
 fi
@@ -569,93 +581,89 @@ fi
 echo "✅ Pre-flight check complete"
 echo
 
+# =============================================================================
 # Run the simulation
+# FIX: Array-based execution — no eval, immune to parentheses in IMT strings
+# FIX: SIMULATION_EXIT_CODE captured immediately after execution
+# =============================================================================
 echo "=== Starting Ground Motion Simulation ==="
-echo "Region: $region"
-echo "Mode: $mode"
-echo "Config: ${config_file:-"default"}"
+echo "Region:  $region"
+echo "Mode:    $mode"
+echo "IMT:     $imt_full"
 echo "Pattern: ${PATTERN:-"default"}"
-echo "Expected output directory: \$CONFIG_OUTPUT_DIR"
+echo "Output:  \$CONFIG_OUTPUT_DIR"
 echo
 
+echo "🚀 Executing simulation (array-based, no eval)"
 
-# Always use direct execution instead of srun
-echo "🚀 Executing simulation with direct command (no srun)"
-echo "📌 This prevents multi-node result fragmentation"
-echo
+SIMULATION_CMD=(python scripts/run_mc.py
+    --region "$region"
+    --mode   "$mode"
+    --imt    "$imt_full"
+    --log-level ERROR)
 
-# Build the command
-SIMULATION_CMD="python scripts/run_mc.py --region $region --mode $mode --log-level ERROR"
 if [[ -n "$config_file" ]]; then
-    SIMULATION_CMD="\$SIMULATION_CMD --config $config_file"
+    SIMULATION_CMD+=(--config "$config_file")
 fi
 if [[ -n "$PATTERN" ]]; then
-    SIMULATION_CMD="\$SIMULATION_CMD --pattern '$PATTERN'"
-    echo "🎯 Using specific pattern: $PATTERN"
+    SIMULATION_CMD+=(--pattern "$PATTERN")
+    echo "🎯 Pattern: $PATTERN"
 fi
 
-echo "🔍 Final command: \$SIMULATION_CMD"
+echo "🔍 Command: \${SIMULATION_CMD[*]}"
 echo
 
-# Execute the simulation
-eval "\$SIMULATION_CMD"
-
-# Log the execution method used
-echo "✅ Simulation executed using direct eval (single-node mode)"
-
-
-# Check exit status
+# FIX: Temporarily disable set -e so we can capture the exit code cleanly
+set +e
+"\${SIMULATION_CMD[@]}"
 SIMULATION_EXIT_CODE=\$?
+set -e
 
-# Post-processing - CONFIG-DRIVEN output verification
+echo "✅ Simulation command finished (exit code: \$SIMULATION_EXIT_CODE)"
+
+# =============================================================================
+# Post-processing
+# =============================================================================
 echo
 echo "=== Post-processing ==="
 if [ \$SIMULATION_EXIT_CODE -eq 0 ]; then
     echo "✅ Simulation completed successfully"
-    
-    # CONFIG-DRIVEN: Check for output files in the CONFIG output directory
     echo "Checking for output files in: \$CONFIG_OUTPUT_DIR"
-    
-    # Count output files
+
     HAZARD_FILES=\$(find "\$CONFIG_OUTPUT_DIR" -name "hazard_results_*.txt" 2>/dev/null | wc -l)
     SUMMARY_FILES=\$(find "\$CONFIG_OUTPUT_DIR" -name "summary_*.csv" 2>/dev/null | wc -l)
     VIZ_FILES=\$(find "\$CONFIG_OUTPUT_DIR/visualizations" -type f 2>/dev/null | wc -l)
-    
+
     echo "Output files found:"
     echo "  Hazard results: \$HAZARD_FILES"
-    echo "  Summary CSVs: \$SUMMARY_FILES"
-    echo "  Visualization files: \$VIZ_FILES"
-    
+    echo "  Summary CSVs:   \$SUMMARY_FILES"
+    echo "  Viz files:      \$VIZ_FILES"
+
     if [ \$HAZARD_FILES -gt 0 ] || [ \$SUMMARY_FILES -gt 0 ]; then
         echo "✅ Output files were created successfully"
-        
-        # Backup important results
-        echo "Backing up results to project directory..."
+
         mkdir -p "\$RSQSIM_PROJECT_DIR/rsqsim_results/$region/$mode"
-        
-        # Use rsync for reliable copying
         if command -v rsync &> /dev/null; then
             rsync -av "\$CONFIG_OUTPUT_DIR/" "\$RSQSIM_PROJECT_DIR/rsqsim_results/$region/$mode/" 2>/dev/null || {
-                echo "Rsync failed, trying cp..."
                 cp -r "\$CONFIG_OUTPUT_DIR"/* "\$RSQSIM_PROJECT_DIR/rsqsim_results/$region/$mode/" 2>/dev/null || true
             }
         else
             cp -r "\$CONFIG_OUTPUT_DIR"/* "\$RSQSIM_PROJECT_DIR/rsqsim_results/$region/$mode/" 2>/dev/null || true
         fi
-        
+
         echo "Results backed up to: \$RSQSIM_PROJECT_DIR/rsqsim_results/$region/$mode/"
     else
         echo "⚠️  No output files found - simulation may have failed silently"
         SIMULATION_EXIT_CODE=1
     fi
-    
-    # Create success summary
+
     cat > "\$RSQSIM_PROJECT_DIR/rsqsim_results/${job_name}_SUCCESS.txt" << SUMMARY
 RSQSim Ground Motion Simulation - SUCCESS
 ========================================
 Job ID: \$SLURM_JOB_ID
 Region: $region
-Mode: $mode
+Mode:   $mode
+IMT:    $imt_full
 Pattern: ${PATTERN:-"default"}
 Completed: \$(date)
 Conda Environment: \$CONDA_DEFAULT_ENV
@@ -667,35 +675,34 @@ Config-Driven Paths:
   Windows: \$CONFIG_WINDOWS_DIR
 
 Output Files Created:
-  Hazard Results: \$HAZARD_FILES files
-  Summary CSVs: \$SUMMARY_FILES files
+  Hazard Results:      \$HAZARD_FILES files
+  Summary CSVs:        \$SUMMARY_FILES files
   Visualization Files: \$VIZ_FILES files
 
 Output Locations:
   Primary: \$CONFIG_OUTPUT_DIR/
-  Backup: \$RSQSIM_PROJECT_DIR/rsqsim_results/$region/$mode/
+  Backup:  \$RSQSIM_PROJECT_DIR/rsqsim_results/$region/$mode/
 
 Final Storage Usage:
-  Work: \$(du -sh \$RSQSIM_WORK_DIR 2>/dev/null | cut -f1 || echo "Unknown")
+  Work:    \$(du -sh \$RSQSIM_WORK_DIR 2>/dev/null | cut -f1 || echo "Unknown")
   Project: \$(du -sh \$RSQSIM_PROJECT_DIR 2>/dev/null | cut -f1 || echo "Unknown")
 SUMMARY
 
 else
     echo "❌ Simulation failed with exit code: \$SIMULATION_EXIT_CODE"
-    
-    # Check if any partial results exist (using config path)
+
     if [ -d "\$CONFIG_OUTPUT_DIR" ]; then
-        echo "Checking for partial results in config output dir..."
+        echo "Checking for partial results..."
         find "\$CONFIG_OUTPUT_DIR" -type f -ls 2>/dev/null | head -10
     fi
-    
-    # Create error summary
+
     cat > "\$RSQSIM_PROJECT_DIR/rsqsim_results/${job_name}_ERROR.txt" << ERROR_SUMMARY
 RSQSim Ground Motion Simulation - ERROR
 ======================================
 Job ID: \$SLURM_JOB_ID
 Region: $region
-Mode: $mode
+Mode:   $mode
+IMT:    $imt_full
 Pattern: ${PATTERN:-"default"}
 Failed: \$(date)
 Exit Code: \$SIMULATION_EXIT_CODE
@@ -720,13 +727,11 @@ fi
 
 echo
 echo "=== Final Summary ==="
-echo "Exit code: \$SIMULATION_EXIT_CODE"
-echo "Conda environment used: \$CONDA_DEFAULT_ENV"
-echo "Results location: \$RSQSIM_PROJECT_DIR/rsqsim_results/$region/$mode/"
-echo "Output directory (from config): \$CONFIG_OUTPUT_DIR"
-echo "Log directory (from config): \$CONFIG_LOG_DIR"
-echo "Log files: $output_dir/"
-echo "Job completed at: \$(date)"
+echo "Exit code:  \$SIMULATION_EXIT_CODE"
+echo "Conda env:  \$CONDA_DEFAULT_ENV"
+echo "Output dir: \$CONFIG_OUTPUT_DIR"
+echo "Log dir:    \$CONFIG_LOG_DIR"
+echo "Completed:  \$(date)"
 
 exit \$SIMULATION_EXIT_CODE
 EOF
@@ -736,7 +741,6 @@ EOF
 # Main Script Logic
 # =============================================================================
 
-# Parse command line arguments
 if [[ $# -lt 2 ]]; then
     print_usage
     exit 1
@@ -755,9 +759,10 @@ QUEUE=$DEFAULT_QUEUE
 PROJECT_ACCOUNT=$PROJECT_ACCOUNT
 CLUSTER_EMAIL=$CLUSTER_EMAIL
 CONFIG_FILE=""
-PATTERN=""  # Initialize pattern variable
+PATTERN=""
 DRY_RUN=false
 CREATE_DIRS=false
+IMT_LABEL="pga"   # default IMT
 
 # Parse options
 while [[ $# -gt 0 ]]; do
@@ -802,6 +807,10 @@ while [[ $# -gt 0 ]]; do
             DRY_RUN=true
             shift
             ;;
+        --imt)
+            IMT_LABEL="$2"
+            shift 2
+            ;;
         --pattern)
             PATTERN="$2"
             shift 2
@@ -828,12 +837,11 @@ fi
 if [[ -z "$RSQSIM_PROJECT_ROOT" ]]; then
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
-    
+
     if [[ ! -f "$PROJECT_ROOT/scripts/run_mc.py" ]]; then
         PROJECT_ROOT="${HOME}/$RSQSIM_HOME_BASE"
         if [[ ! -f "$PROJECT_ROOT/scripts/run_mc.py" ]]; then
             echo "❌ Error: Could not find project root with run_mc.py"
-            echo "Tried: $PROJECT_ROOT"
             exit 1
         fi
     fi
@@ -841,69 +849,60 @@ else
     PROJECT_ROOT="$RSQSIM_PROJECT_ROOT"
 fi
 
-# Create folder structure if requested or if it doesn't exist
+# Create folder structure if needed
 if [[ "$CREATE_DIRS" == "true" ]] || [[ "$DRY_RUN" == "false" ]]; then
     log_message "Creating folder structure before job submission..."
-    create_folder_structure "$REGION" "$MODE"
+    create_folder_structure "$REGION" "$MODE" "$IMT_LABEL"
 fi
 
 # =============================================================================
-# CRITICAL: Detect if we were called by submit_parallel_windows.sh (via sbatch)
-# vs. being run directly by the user (from login node OR interactive session).
-#
-# When submit_parallel_windows.sh calls: sbatch run_on_cluster.sh ...
-# we're already ON a compute node with resources allocated - run directly.
-#
-# When the user runs: ./run_on_cluster.sh los_angeles sequential
-# (even from an interactive salloc session), we should generate and sbatch.
-#
-# Detection: submit_parallel_windows.sh sets RSQSIM_SUBMITTED_BY_PARALLEL=1
+# CRITICAL: Detect execution mode
+# submit_parallel_windows.sh sets RSQSIM_SUBMITTED_BY_PARALLEL=1 when it
+# calls sbatch on this script, meaning we are already on a compute node
+# and should execute directly rather than submitting another sbatch job.
 # =============================================================================
 
 if [[ "${RSQSIM_SUBMITTED_BY_PARALLEL:-}" == "1" ]]; then
-    # =========================================================================
-    # EXECUTION MODE: Called by submit_parallel_windows.sh - run directly
-    # =========================================================================
+    # -------------------------------------------------------------------------
+    # EXECUTION MODE: already on a compute node — run directly
+    # -------------------------------------------------------------------------
     log_message "🔧 Called by submit_parallel_windows.sh (SLURM_JOB_ID=$SLURM_JOB_ID) - executing directly"
-    
-    # Generate the job script content but execute it directly instead of submitting
+
     JOB_SCRIPT="/tmp/rsqsim_${REGION}_${MODE}_$$.sh"
-    generate_slurm_script "$REGION" "$MODE" "$CONFIG_FILE" > "$JOB_SCRIPT"
+    generate_slurm_script "$REGION" "$MODE" "$CONFIG_FILE" "$IMT_LABEL" > "$JOB_SCRIPT"
     chmod +x "$JOB_SCRIPT"
-    
-    # Strip the #SBATCH headers and execute the script body directly
-    # (we're already in a SLURM allocation, those directives are irrelevant)
+
     log_message "Executing simulation directly on allocated node..."
-    echo "  Region: $REGION"
-    echo "  Mode: $MODE"
+    echo "  Region:  $REGION"
+    echo "  Mode:    $MODE"
+    echo "  IMT:     $IMT_LABEL"
     echo "  Pattern: ${PATTERN:-"default"}"
-    echo "  SLURM Job ID: $SLURM_JOB_ID"
-    echo "  Node: $(hostname)"
+    echo "  Job ID:  $SLURM_JOB_ID"
+    echo "  Node:    $(hostname)"
     echo
-    
-    # Source the script (skip #SBATCH lines, they're just comments to bash)
+
     bash "$JOB_SCRIPT"
     EXIT_CODE=$?
-    
+
     rm -f "$JOB_SCRIPT"
-    
+
     if [[ $EXIT_CODE -ne 0 ]]; then
         log_message "❌ Simulation failed with exit code: $EXIT_CODE"
         exit $EXIT_CODE
     fi
-    
+
     log_message "✅ Simulation completed successfully"
 
 else
-    # =========================================================================
-    # SUBMISSION MODE: We're on a login node - generate and submit via sbatch
-    # =========================================================================
+    # -------------------------------------------------------------------------
+    # SUBMISSION MODE: on a login node — generate script and submit via sbatch
+    # -------------------------------------------------------------------------
     log_message "Generating job script for BC cluster..."
-    
+
     JOB_SCRIPT="/tmp/rsqsim_${REGION}_${MODE}_$$.sh"
-    generate_slurm_script "$REGION" "$MODE" "$CONFIG_FILE" > "$JOB_SCRIPT"
+    generate_slurm_script "$REGION" "$MODE" "$CONFIG_FILE" "$IMT_LABEL" > "$JOB_SCRIPT"
     chmod +x "$JOB_SCRIPT"
-    
+
     if [[ "$DRY_RUN" == "true" ]]; then
         log_message "Job script (dry run):"
         echo "================================"
@@ -911,18 +910,18 @@ else
         echo "================================"
     else
         log_message "Submitting job..."
-        echo "  Region: $REGION"
-        echo "  Mode: $MODE"
+        echo "  Region:  $REGION"
+        echo "  Mode:    $MODE"
+        echo "  IMT:     $IMT_LABEL"
         echo "  Pattern: ${PATTERN:-"default"}"
-        echo "  Nodes: $NODES"
-        echo "  Cores per node: $CORES_PER_NODE"
-        echo "  Memory: $MEMORY"
-        echo "  Queue: $QUEUE"
-        echo "  Wall time: $WALLTIME"
+        echo "  Cores:   $CORES_PER_NODE"
+        echo "  Memory:  $MEMORY"
+        echo "  Queue:   $QUEUE"
+        echo "  Time:    $WALLTIME"
         echo
-        
+
         sbatch "$JOB_SCRIPT"
-        
+
         if [[ $? -eq 0 ]]; then
             log_message "✅ Job submitted successfully!"
             echo
@@ -930,9 +929,7 @@ else
             echo "  squeue -u $USER"
             echo
             echo "Output location (from config):"
-            
-            # Show the config-driven output path
-            extracted=$(extract_config_paths "$REGION" "$MODE" "$PROJECT_ROOT" 2>/dev/null)
+            extracted=$(extract_config_paths "$REGION" "$MODE" "$PROJECT_ROOT" "$IMT_LABEL" 2>/dev/null)
             config_out=$(echo "$extracted" | grep '^CONFIG_OUTPUT_DIR=' | cut -d'"' -f2)
             if [[ -n "$config_out" ]]; then
                 echo "  $config_out"
@@ -943,7 +940,7 @@ else
             log_message "❌ Job submission failed"
             exit 1
         fi
-        
+
         rm -f "$JOB_SCRIPT"
     fi
 fi

@@ -3,6 +3,11 @@ Full California Region Configuration
 
 Regional-specific configuration that inherits from base config.
 Only contains Full California-specific overrides - no redundant settings.
+
+FIX (2025-04): generate_paths() now accepts an `imt` parameter so that
+PGA, SA(0.2), and SA(1.0) runs write to SEPARATE output directories and
+never collide.  The IMT label is sanitised (parentheses removed) so it
+is safe to use in shell paths without triggering bash eval errors.
 """
 
 import os
@@ -127,6 +132,26 @@ full_california_MAJOR_CITIES_SECOND = [
 
 
 # ============================================================================
+# IMT label helper
+# ============================================================================
+
+def _imt_dir_label(imt: str) -> str:
+    """
+    Convert an IMT string to a shell-safe directory label.
+
+    Examples
+    --------
+    'PGA'     -> 'pga'
+    'SA(0.2)' -> 'sa0p2'
+    'SA(1.0)' -> 'sa1p0'
+    """
+    label = imt.strip().lower()
+    # Remove parentheses and replace decimal point with 'p'
+    label = label.replace('(', '').replace(')', '').replace('.', 'p')
+    return label
+
+
+# ============================================================================
 # Helper Functions
 # ============================================================================
 
@@ -143,33 +168,63 @@ def get_region_bounds():
     }
 
 
-def generate_paths(mode: str = "sequential"):
-    """Generate standardized paths for Full California"""
+def generate_paths(mode: str = "sequential", imt: str = "PGA"):
+    """
+    Generate standardised paths for Full California.
+
+    Parameters
+    ----------
+    mode : str
+        'sequential' or 'random'
+    imt : str
+        Intensity measure type: 'PGA', 'SA(0.2)', or 'SA(1.0)'.
+        The label is sanitised so paths never contain parentheses,
+        which previously caused bash `eval` failures on the cluster.
+    """
+    imt_label = _imt_dir_label(imt)          # e.g. 'pga', 'sa0p2', 'sa1p0'
     base_output = os.path.join(RSQSIM_WORK_DIR, 'output')
-    
+    region_imt  = f"full_california_{imt_label}"   # e.g. 'full_california_pga'
+
     return {
-        # Input
+        # Input (same windows regardless of IMT)
         "windows_dir": f"{RSQSIM_WORK_DIR}/data/Catalog_4983/windows/full_california/{mode}",
-        
-        # Output
-        "output_dir": f"{base_output}/full_california/{mode}",
-        "log_dir": f"{RSQSIM_WORK_DIR}/logs/full_california/{mode}",
-        
-        # Visualizations
-        "viz_dir": f"{base_output}/full_california/{mode}/visualizations",
-        "maps_dir": f"{base_output}/full_california/{mode}/visualizations/maps",
-        "plots_dir": f"{base_output}/full_california/{mode}/visualizations/plots",
-        "gis_dir": f"{base_output}/full_california/{mode}/visualizations/gis",
-        
+
+        # Output — IMT-specific subdirectory prevents cross-IMT collisions
+        "output_dir": f"{base_output}/{region_imt}/{mode}",
+        "log_dir":    f"{RSQSIM_WORK_DIR}/logs/{region_imt}/{mode}",
+
+        # Visualisations
+        "viz_dir":   f"{base_output}/{region_imt}/{mode}/visualizations",
+        "maps_dir":  f"{base_output}/{region_imt}/{mode}/visualizations/maps",
+        "plots_dir": f"{base_output}/{region_imt}/{mode}/visualizations/plots",
+        "gis_dir":   f"{base_output}/{region_imt}/{mode}/visualizations/gis",
+
         # Summary
-        "regional_summary_dir": f"{base_output}/full_california/{mode}/regional_summary"
+        "regional_summary_dir": f"{base_output}/{region_imt}/{mode}/regional_summary",
     }
+
+
+def generate_grid_sites(spacing: float = 0.25):
+    """Generate grid sites within the Full California polygon"""
+    bounds = get_region_bounds()
+    sites = []
+    
+    lat = bounds["min_lat"]
+    while lat <= bounds["max_lat"]:
+        lon = bounds["min_lon"]
+        while lon <= bounds["max_lon"]:
+            if point_in_polygon(lat, lon, full_california_POLYGON):
+                sites.append((round(lat, 4), round(lon, 4)))
+            lon += spacing
+        lat += spacing
+    
+    return sites
 
 
 def create_directories(paths: dict):
     """Create all necessary directories"""
     essential_dirs = [
-        "output_dir", "log_dir", "viz_dir", 
+        "output_dir", "log_dir", "viz_dir",
         "maps_dir", "plots_dir", "gis_dir", "regional_summary_dir"
     ]
     
@@ -214,54 +269,41 @@ def point_in_polygon(lat, lon, polygon):
     return inside
 
 
-def generate_grid_sites(spacing=0.1):
-    """Generate sites within Full California polygon"""
-    bounds = get_region_bounds()
-    sites = []
-    
-    lat = bounds['min_lat']
-    while lat <= bounds['max_lat']:
-        lon = bounds['min_lon']
-        while lon <= bounds['max_lon']:
-            if point_in_polygon(lat, lon, full_california_POLYGON):
-                sites.append((lat, lon))
-            lon += spacing
-        lat += spacing
-    
-    logger.info(f"Generated {len(sites)} sites with {spacing}° spacing")
-    return sites
-
-
-# ============================================================================
-# Main Configuration Function
-# ============================================================================
-
-def load_config(mode: str = "sequential"):
+def load_config(mode: str = "sequential", imt: str = "PGA"):
     """
-    Load Full California configuration
-    
-    Inherits from base config and only overrides Full California-specific settings.
-    
-    Args:
-        mode: Analysis mode ('sequential' or 'random')
-    
-    Returns:
-        dict: Complete configuration for Full California
+    Load the complete Full California configuration.
+
+    Parameters
+    ----------
+    mode : str
+        'sequential' or 'random'
+    imt : str
+        Intensity measure type passed through to generate_paths().
     """
-    logger.info(f"🚀 Loading Full California config for {mode} mode")
-    
-    # 1. Load base configuration (contains all GMPE settings, defaults, etc.)
+    logger.info(f"🚀 Loading Full California config for mode={mode}, imt={imt}")
+
+    # 1. Load base configuration
     base_config = load_gmpe_config()
     logger.debug("✅ Loaded base GMPE configuration")
-    
+
     # 2. Get Full California-specific data
     bounds = get_region_bounds()
-    paths = generate_paths(mode)
-    
+    paths  = generate_paths(mode, imt)
+
     # 3. Create directories
     create_directories(paths)
-    
-    # 4. Build Full California-specific configuration (ONLY overrides)
+
+    # 4. Determine numeric period from IMT string
+    imt_upper = imt.strip().upper()
+    if imt_upper == "PGA":
+        period = 0.01
+    elif imt_upper.startswith("SA(") and imt_upper.endswith(")"):
+        period = float(imt_upper[3:-1])
+    else:
+        period = 0.01
+        logger.warning(f"⚠️  Unrecognised IMT '{imt}', defaulting period to 0.01 (PGA)")
+
+    # 5. Build Full California-specific configuration
     full_california_config = {
         # Regional information
         "region": {
@@ -273,11 +315,11 @@ def load_config(mode: str = "sequential"):
             "mode": mode,
             "major_cities": full_california_MAJOR_CITIES
         },
-        
-        # Paths (Full California-specific)
+
+        # Paths (IMT-specific)
         "paths": paths,
-        
-        # Site configuration (Full California-specific overrides)
+
+        # Site configuration
         "site": {
             "grid_mode": False,
             "grid_lat_min": bounds["min_lat"],
@@ -286,17 +328,13 @@ def load_config(mode: str = "sequential"):
             "grid_lon_max": bounds["max_lon"],
             "grid_lat_spacing": 0.2,
             "grid_lon_spacing": 0.2,
-            "sites": generate_grid_sites(0.1),
+            "sites": generate_grid_sites(0.25),
             "max_distance_km": 300.0,
-            # Inherit vs30, z1p0, scatter settings from base config
-            **{k: v for k, v in base_config["site_defaults"].items() 
+            **{k: v for k, v in base_config["site_defaults"].items()
                if k in ["vs30", "z1p0", "z2p5", "include_scatter", "scatter_std_dev"]}
         },
-        
+
         "gmpe": {
-            # Choose one of the options below:
-            
-            # OPTION 1: NSHM 2023 Standard (recommended)
             "use_openquake": False,
             "use_ensemble": True,
             "models": ["ASK14", "BSSA14", "CB14", "CY14"],
@@ -304,130 +342,50 @@ def load_config(mode: str = "sequential"):
                 "ASK14": 0.25,
                 "BSSA14": 0.25,
                 "CB14": 0.25,
-                "CY14": 0.25
+                "CY14": 0.25,
             },
-            
-            # OPTION 2: Custom 2-model ensemble (uncomment to use)
-            # "use_ensemble": True,
-            # "models": ["CB14", "ASK14"],
-            # "ensemble_weights": {
-            #     "CB14": 0.6,
-            #     "ASK14": 0.4
-            # },
-            
-            # OPTION 3: Single model only (uncomment to use)
-            # "use_ensemble": False,
-            # "models": ["CB14"],
-            # "ensemble_weights": {
-            #     "CB14": 1.0
-            # },
-            
-            # Common settings
             "default_model": "CB14",
             "mechanism": "strike-slip",
+            # IMT driven by the function argument — no more hardcoded strings
+            "imt": imt,
+            "period": period,
         },
-        
-        # Regional analysis (Full California-specific)
+
+        # Regional analysis
         "regional_analysis": {
             "enabled": True,
             "multi_window_comparison": True,
             "statistical_summary": True,
-            "polygon_filtering": True
+            "polygon_filtering": True,
         },
-        
-        # Performance (Full California-specific if different from base)
+
+        # Performance
         "resource_limits": {
             "max_memory_gb": 16,
             "batch_size": 50,
-            "max_events_per_site": 20000
-        }
+            "max_events_per_site": 20000,
+        },
     }
-    
-    # 5. Merge configurations (base + Full California overrides)
+
+    # 6. Merge configurations
     final_config = {**base_config, **full_california_config}
-    
-    # 6. Quick validation
+
+    # 7. Quick validation
     if not os.path.exists(paths["windows_dir"]):
         logger.warning(f"⚠️  Windows directory not found: {paths['windows_dir']}")
     else:
         csv_files = glob.glob(os.path.join(paths["windows_dir"], "*.csv"))
         logger.info(f"✅ Found {len(csv_files)} window files")
-    
-    # 7. Log GMPE configuration
+
     gmpe_cfg = final_config.get('gmpe', {})
     if gmpe_cfg.get('use_ensemble'):
-        logger.info(f"📊 Using ensemble: {gmpe_cfg.get('models')}")
-        logger.info(f"   Weights: {gmpe_cfg.get('ensemble_weights')}")
+        logger.info(f"📊 Ensemble: {gmpe_cfg.get('models')}  IMT={imt}  period={period}s")
     else:
-        logger.info(f"📊 Using single model: {gmpe_cfg.get('default_model')}")
-    
-    logger.info(f"✅ Full California configuration loaded for {mode} mode")
+        logger.info(f"📊 Single model: {gmpe_cfg.get('default_model')}  IMT={imt}")
+
+    logger.info(f"✅ Full California config loaded  mode={mode}  imt={imt}")
     return final_config
 
-def verify_new_polygon():
-    """Test the updated configuration"""
-    import logging
-    logging.basicConfig(level=logging.INFO)
-    
-    print("\n" + "="*70)
-    print("VERIFICATION: New Polygon Configuration")
-    print("="*70)
-    
-    # Test different spacings
-    for spacing in [0.1, 0.2, 0.3]:
-        sites = generate_grid_sites(spacing)
-        bounds = get_region_bounds()
-        
-        print(f"\nSpacing {spacing}°:")
-        print(f"  Total sites: {len(sites)}")
-        print(f"  Lat range: {bounds['min_lat']:.2f} to {bounds['max_lat']:.2f}")
-        print(f"  Lon range: {bounds['min_lon']:.2f} to {bounds['max_lon']:.2f}")
-        
-        # Check for potential offshore sites
-        # Rough heuristic: sites west of -124.5° or in Channel Islands region
-        offshore_count = 0
-        channel_islands_count = 0
-        
-        for lat, lon in sites:
-            # Too far west (offshore Pacific)
-            if lon < -124.5:
-                offshore_count += 1
-            # Channel Islands region (offshore between SB and LA)
-            if 33.5 < lat < 34.5 and lon < -119.5:
-                channel_islands_count += 1
-        
-        print(f"  Potential offshore (west of -124.5°): {offshore_count} ({100*offshore_count/len(sites) if len(sites)>0 else 0:.1f}%)")
-        print(f"  Potential Channel Islands area: {channel_islands_count} ({100*channel_islands_count/len(sites) if len(sites)>0 else 0:.1f}%)")
-        
-        onshore_pct = 100 * (1 - (offshore_count + channel_islands_count) / len(sites)) if len(sites) > 0 else 0
-        print(f"  ✓ Estimated onshore: {onshore_pct:.1f}%")
-    
-    print("\n" + "="*70)
-    print("EXPECTED RESULTS:")
-    print("="*70)
-    print("✅ 0.1° spacing: ~1200-1500 sites (very detailed, slow)")
-    print("✅ 0.2° spacing: ~300-400 sites (RECOMMENDED - good balance)")
-    print("✅ 0.3° spacing: ~135-170 sites (quick testing)")
-    print("✅ Offshore percentage should be <3%")
-    print("✅ If all checks pass, configuration is ready!")
-    
-    # Quick comparison
-    print("\n" + "="*70)
-    print("OLD vs NEW COMPARISON:")
-    print("="*70)
-    print("OLD polygon (lines 21-28 before changes):")
-    print("  - Extended far offshore")
-    print("  - Included Channel Islands")
-    print("  - ~4800-5000 sites at 0.1° spacing")
-    print("  - Many low-hazard offshore sites")
-    print("\nNEW polygon:")
-    print("  - Traces actual coastline")
-    print("  - Excludes offshore areas")
-    print("  - ~1200-1500 sites at 0.1° spacing")
-    print("  - ~300-400 sites at 0.2° spacing (RECOMMENDED)")
-    print("  - Focus on populated onshore regions")
-    
-    return sites
 
 # ============================================================================
 # Testing
@@ -435,19 +393,10 @@ def verify_new_polygon():
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
-    
-    print("Full California Configuration")
-    print("=" * 60)
-    
-    # Test loading
-    config = load_config("sequential")
-    
-    print(f"\n✅ Configuration loaded successfully:")
-    print(f"   Region: {config['region']['name']}")
-    print(f"   Mode: {config['region']['mode']}")
-    print(f"   GMPE Model: {config['gmpe']['default_model']}")  # Inherited from base
-    print(f"   Output: {config['paths']['output_dir']}")
-    print(f"   Grid sites: {len(generate_grid_sites(0.15))}")
 
-    print("\n" + "="*70)
-    verify_new_polygon()
+    for test_imt in ["PGA", "SA(0.2)", "SA(1.0)"]:
+        print(f"\n{'='*60}")
+        print(f"IMT: {test_imt}")
+        paths = generate_paths("sequential", test_imt)
+        print(f"  output_dir : {paths['output_dir']}")
+        print(f"  log_dir    : {paths['log_dir']}")

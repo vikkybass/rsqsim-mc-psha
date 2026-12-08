@@ -22,6 +22,14 @@ from src.unified_gmpe import log_a
 # Create a module-level logger
 logger = logging.getLogger(__name__)
 
+# Catalog 4983 spans 714,033.8 yr (t_max - t_min over 12,378,131 events, divided
+# by seconds_per_year = 31557600.0). Split into 14 non-overlapping windows.
+# Keep in sync with config["simulation"]["synduration"].
+CATALOG_SPAN_YEARS = 714033.8
+N_WINDOWS = 14
+DEFAULT_WINDOW_YEARS = CATALOG_SPAN_YEARS / N_WINDOWS   # 51002.42
+
+
 def setup_logging(log_level=logging.INFO):
     """Set up logging with the specified level"""
     logging.basicConfig(
@@ -798,12 +806,61 @@ def calculate_hazard_values(synthetic_events, site_lat, site_lon, synduration, o
     """
     
     # Check which method to use
-    calculation_method = config.get('hazard_calculation', {}).get('method', 'c_style')
-    
-    if calculation_method == 'c_style':
+    calculation_method = config.get('hazard_calculation', {}).get('method', 'fixed_grid')
+
+    if calculation_method == 'fixed_grid':
+        return calculate_hazard_values_fixed_grid(synthetic_events, site_lat, site_lon, synduration, output_settings, config)
+    elif calculation_method == 'c_style':
         return calculate_hazard_values_c_style(synthetic_events, site_lat, site_lon, synduration, output_settings, config)
     else:
         return calculate_hazard_values_high_res(synthetic_events, site_lat, site_lon, synduration, output_settings, config)
+
+
+def calculate_hazard_values_fixed_grid(synthetic_events, site_lat, site_lon, synduration, output_settings, config):
+    """
+    Hazard curve on a FIXED intensity-measure grid shared by every site and window.
+
+    The c_style and high_res paths both set the top of the grid from
+    max(gmvalues) at that site, so the threshold spacing varied site to site and
+    window to window. With c_style's 10 usable points that produced ~2.25x gaps
+    between thresholds, and the 475/975/2475-yr values shifted by 4-5% (up to
+    9.4%) depending only on whether interpolation was done semi-log or log-log.
+    A fixed, fine grid makes that choice immaterial and matches how USGS NSHM and
+    OpenQuake define intensity levels.
+    """
+    try:
+        if not synthetic_events:
+            return {'ground_motions': [], 'annual_rates': [], 'hazard_values': [], 'probabilities': {}}
+
+        gmvalues = np.power(10, np.array([event.log10_a for event in synthetic_events]))
+
+        grid_cfg = config.get('hazard_calculation', {})
+        gm_min = grid_cfg.get('grid_min_g', 0.005)
+        gm_max = grid_cfg.get('grid_max_g', 5.0)
+        num_points = grid_cfg.get('grid_points', 100)
+
+        gm_thresholds = np.logspace(math.log10(gm_min), math.log10(gm_max), num_points)
+
+        # Exceedance count per threshold in one pass (sorted-array search rather
+        # than a Python loop over thresholds).
+        gm_sorted = np.sort(gmvalues)
+        counts = len(gm_sorted) - np.searchsorted(gm_sorted, gm_thresholds, side='left')
+        lambda_values = counts / synduration
+
+        hazard_values = 1 - np.exp(-lambda_values)
+
+        probabilities = calculate_probabilities(lambda_values, gm_thresholds, output_settings)
+
+        return {
+            'ground_motions': gm_thresholds.tolist(),
+            'annual_rates': lambda_values.tolist(),
+            'hazard_values': hazard_values.tolist(),
+            'probabilities': probabilities
+        }
+
+    except Exception as e:
+        logger.error(f"Error in fixed-grid hazard calculation: {e}")
+        return {'ground_motions': [], 'annual_rates': [], 'hazard_values': [], 'probabilities': {}}
 
 def calculate_hazard_values_c_style(synthetic_events, site_lat, site_lon, synduration, output_settings, config):
     """C-style calculation: 10 points, direct GM interpolation"""
@@ -831,7 +888,11 @@ def calculate_hazard_values_c_style(synthetic_events, site_lat, site_lon, syndur
         lambda_values = []
         hazval = []
         
-        for i in range(40):
+        # 10 points, matching the gminc spacing computed above. This loop
+        # previously ran range(40) against /9 spacing, so thresholds 11-40 landed
+        # far above gmmax (out to ~1e11 g), scored zero exceedances and were
+        # discarded by calculate_probabilities. Harmless but misleading.
+        for i in range(10):
             # Proper log-space distribution
             log_gm = log_gmmin + (gminc * i)
             gm_threshold = math.pow(10, log_gm)
@@ -1957,12 +2018,14 @@ def extract_window_time_range(window_id, config):
             except Exception as e:
                 logger.debug(f"Error reading metadata file: {e}")
         
-        # Fallback: estimate from window ID (assuming 50,000 year windows)
+        # Fallback: estimate from window ID. Display only - used when the window
+        # metadata file cannot be read. Must track config synduration, otherwise
+        # it reports stale 50-kyr ranges after a rewindowing.
         try:
             window_num = int(window_id.lstrip('0')) if window_id.isdigit() else 1
-            start_year = (window_num - 1) * 50000
-            end_year = window_num * 50000
-            return f"{start_year:,} - {end_year:,} years"
+            start_year = (window_num - 1) * DEFAULT_WINDOW_YEARS
+            end_year = window_num * DEFAULT_WINDOW_YEARS
+            return f"{start_year:,.0f} - {end_year:,.0f} years"
         except (ValueError, TypeError):
             return f"Window {window_id}"
         

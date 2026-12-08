@@ -143,3 +143,8 @@ Thumbs.db
 !data/.gitkeep
 !logs/.gitkeep
 !output/.gitkeep
+# Paper analysis scripts mirror the local project layout (Results/...), which the
+# "results/" rule above would otherwise hide on case-insensitive file systems.
+!paper_analysis/Results/
+!paper_analysis/Results/**
+!docs/images/*.png

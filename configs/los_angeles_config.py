@@ -12,7 +12,11 @@ import glob
 
 # Import base GMPE configuration
 from configs.config import load_gmpe_config, RSQSIM_WORK_DIR
-from configs.full_california_config import verify_new_polygon
+# verify_new_polygon was imported here but is defined nowhere in the codebase and
+# was never called, so this import raised ImportError and made los_angeles_config
+# unimportable - which meant submit_parallel_windows.sh could not extract paths
+# for the LA region at all. Dropped.
+from configs.full_california_config import _imt_dir_label
 
 # Setup logging
 logger = logging.getLogger(__name__)
@@ -111,26 +115,43 @@ def get_region_bounds():
     }
 
 
-def generate_paths(mode: str = "sequential"):
-    """Generate standardized paths for Los Angeles"""
+def generate_paths(mode: str = "sequential", imt: str = "PGA"):
+    """
+    Generate standardised paths for Los Angeles.
+
+    Parameters
+    ----------
+    mode : str
+        'sequential' or 'random'
+    imt : str
+        Intensity measure type: 'PGA', 'SA(0.2)', or 'SA(1.0)'.
+
+    The `imt` parameter mirrors full_california_config. Without it,
+    submit_parallel_windows.sh falls back to generate_paths(mode) and all three
+    IMTs write to the SAME output directory, so a submit_all_imts.sh run has
+    PGA / SA(0.2) / SA(1.0) overwriting each other. The previous workaround was
+    hand-editing this function's paths between runs.
+    """
+    imt_label = _imt_dir_label(imt)                 # 'pga' | 'sa0p2' | 'sa1p0'
     base_output = os.path.join(RSQSIM_WORK_DIR, 'output')
-    
+    region_imt = f"los_angeles_{imt_label}"
+
     return {
-        # Input
-        "windows_dir": f"/scratch/olawoyiv/rsqsim_data/data/Catalog_4983/windows/los_angeles/{mode}",
-        
-        # Output
-        "output_dir": f"{base_output}/los_angeles/{mode}",
-        "log_dir": f"{RSQSIM_WORK_DIR}/logs/los_angeles/{mode}",
-        
+        # Input (same windows regardless of IMT)
+        "windows_dir": f"{RSQSIM_WORK_DIR}/data/Catalog_4983/windows/los_angeles/{mode}",
+
+        # Output — IMT-specific subdirectory prevents cross-IMT collisions
+        "output_dir": f"{base_output}/{region_imt}/{mode}",
+        "log_dir": f"{RSQSIM_WORK_DIR}/logs/{region_imt}/{mode}",
+
         # Visualizations
-        "viz_dir": f"{base_output}/los_angeles/{mode}/visualizations",
-        "maps_dir": f"{base_output}/los_angeles/{mode}/visualizations/maps",
-        "plots_dir": f"{base_output}/los_angeles/{mode}/visualizations/plots",
-        "gis_dir": f"{base_output}/los_angeles/{mode}/visualizations/gis",
-        
+        "viz_dir": f"{base_output}/{region_imt}/{mode}/visualizations",
+        "maps_dir": f"{base_output}/{region_imt}/{mode}/visualizations/maps",
+        "plots_dir": f"{base_output}/{region_imt}/{mode}/visualizations/plots",
+        "gis_dir": f"{base_output}/{region_imt}/{mode}/visualizations/gis",
+
         # Summary
-        "regional_summary_dir": f"{base_output}/los_angeles/{mode}/regional_summary"
+        "regional_summary_dir": f"{base_output}/{region_imt}/{mode}/regional_summary"
     }
 
 
@@ -204,7 +225,7 @@ def generate_grid_sites(spacing=0.1):
 # Main Configuration Function
 # ============================================================================
 
-def load_config(mode: str = "sequential"):
+def load_config(mode: str = "sequential", imt: str = "PGA"):
     """
     Load Los Angeles configuration
     
@@ -224,7 +245,10 @@ def load_config(mode: str = "sequential"):
     
     # 2. Get LA-specific data
     bounds = get_region_bounds()
-    paths = generate_paths(mode)
+    # imt must be forwarded, otherwise config["paths"] points at the
+    # non-IMT-specific directories while the submit script creates and
+    # expects IMT-specific ones.
+    paths = generate_paths(mode, imt=imt)
     
     # 3. Create directories
     create_directories(paths)

@@ -295,11 +295,24 @@ def process_single_site(args):
     coords = np.array([[e.cent_lat, e.cent_lon] for e in catalog_events])
     epic_dists_km = calculate_distance_vectorized(site_lat, site_lon, coords)
 
-    nearby_mask = epic_dists_km <= (max_distance + 50.0)
+    # 2026-11-04: per-event buffer instead of a fixed +50 km.
+    # The centroid lies inside the rupture's bounding box, so every slipped patch is
+    # within bbox_diagonal of it. A fixed +50 km dropped long ruptures (e.g. M7.8 San
+    # Andreas, ~300 km long) whose centroid is >350 km away but whose end is <300 km
+    # from the site. The exact R_rup <= max_distance test below still decides.
+    if rupture_cache is not None:
+        extent_km = np.array([
+            rupture_cache[e.event_id].bbox_diagonal / 1000.0
+            if e.event_id in rupture_cache else 50.0
+            for e in catalog_events])
+    else:
+        extent_km = np.full(len(catalog_events), 50.0)
+    nearby_mask = epic_dists_km <= (max_distance + np.maximum(extent_km, 50.0) + 5.0)
     nearby_indices = np.where(nearby_mask)[0]
     events_too_distant = int((~nearby_mask).sum())
 
-    logger.info(f"  Vectorized pre-filter: {len(nearby_indices)} / {len(catalog_events)} events within {max_distance + 50:.0f}km")
+    logger.info(f"  Vectorized pre-filter: {len(nearby_indices)} / {len(catalog_events)} events within "
+                f"{max_distance:.0f} km + per-event rupture extent of the centroid")
 
     
 

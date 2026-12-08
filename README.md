@@ -5,6 +5,20 @@
 
 A physics-based probabilistic seismic hazard assessment framework that integrates RSQSim earthquake catalogs with ground motion prediction equations (GMPEs) using Monte Carlo sampling methods.
 
+![2,475-year PGA for Los Angeles: RSQSim vs. USGS NSHM 2023](docs/images/LA_PGA_2475yr_RSQSim_vs_NSHM2023.png)
+
+*2,475-year return-period PGA for the Los Angeles study area: (a) RSQSim-based hazard, (b) USGS NSHM 2023, (c–d) absolute and percent difference.*
+
+## 📌 Key Results
+
+- **Benchmarked against the USGS 2023 National Seismic Hazard Model** for Los Angeles (189 sites) and the San Francisco Bay Area (233 sites), for PGA, SA(0.2 s), and SA(1.0 s) at 475-, 975-, and 2475-yr return periods.
+- **2475-yr PGA** from the RSQSim catalog is on average 13% below NSHM 2023 in LA and 8% below in the Bay Area. Against the NSHM 2023 fault sources alone (no gridded seismicity) it is 6% lower in LA and 2% higher in the Bay Area.
+- **Like-for-like with Shaw et al. (2018):** with only M ≥ 6.5 ruptures in both models, the mean absolute natural-log difference in 2475-yr PGA is 0.12 (LA) and 0.11 (Bay Area), close to the 0.10 they found against UCERF3.
+- **Window-to-window uncertainty** of the hazard (14 sequential 51-kyr windows of the 714-kyr catalog) is below 8% at every site, intensity measure, and return period.
+- **Runs at scale:** every M ≥ 5 rupture with a slipped patch within 300 km of a site (2.1 million for LA, 4.2 million for the Bay Area over the 14 windows), each with its own faulting mechanism, run as parallel SLURM jobs on an HPC cluster.
+
+📄 Paper in preparation for *BSSA* · 🖼️ Presented at SSA 2026 and ES-SSA 2026
+
 ## 🎯 Overview
 
 This project implements a Monte Carlo-based PSHA framework that:
@@ -67,8 +81,8 @@ cartopy >= 0.20  # For map projections
 
 ```bash
 # Clone repository
-git clone https://github.com/vikkybass/rsqsim_mc_psha.git
-cd rsqsim_mc_psha
+git clone https://github.com/vikkybass/rsqsim-mc-psha.git
+cd rsqsim-mc-psha
 
 # Create virtual environment
 python -m venv venv
@@ -84,7 +98,7 @@ pip install -e .
 ### Option 2: Direct Installation
 
 ```bash
-pip install git+https://github.com/vikkybass/rsqsim_mc_psha.git
+pip install git+https://github.com/vikkybass/rsqsim-mc-psha.git
 ```
 
 ### Option 3: HPC Cluster Setup
@@ -106,7 +120,7 @@ pip install --break-system-packages -r requirements.txt
 ## 📁 Project Structure
 
 ```text
-rsqsim_mc/
+rsqsim-mc-psha/
 │
 ├── src/                              # Core source code
 │   ├── gm_simulator_main.py          # Main simulation orchestrator
@@ -136,9 +150,9 @@ rsqsim_mc/
 │   ├── windows/                      # Time-windowed subcatalogs
 │   └── output/                       # Ground motion results
 │
-├── tests/                            # Unit tests (to be added)
+├── tests/                            # Test package (pytest suite in progress)
 │
-├── docs/                             # Documentation
+├── docs/images/                      # README figures
 │
 ├── requirements.txt                  # Python dependencies
 ├── setup.py                          # Package installation
@@ -223,6 +237,30 @@ squeue -u $USER
 # Check individual job output
 tail -f /scratch/$USER/rsqsim_jobs/los_angeles/sequential/*.out
 ```
+
+## 📄 Reproducing the BSSA manuscript
+
+`paper_analysis/` holds every script behind the numbers, tables, and figures of the BSSA manuscript
+(*Physics-Based Probabilistic Seismic Hazard Analysis Using RSQSim Synthetic Catalogs: Comparison with
+the USGS National Seismic Hazard Model 2023 for Los Angeles and San Francisco*). It mirrors the
+local project layout, so the scripts find their data through relative paths (`Results/...`,
+`nshm2023_run/...`). Data, windows, and outputs are not in the repository.
+
+| Step | Script(s) | Paper item |
+|---|---|---|
+| Polygon windows (rate comparison) | `Results/window_rework_2026-08/repartition_windows.py` | Figs 4–6, Table 2 |
+| 300-km windows + per-rupture mechanism | `Results/window_rework_2026-11_300km/build_300km_windows.py` (see its README) | all hazard results, Table 1 |
+| Cluster hazard run | `src/gm_simulator_main.py`, `src/gmpe_adapter.py`, `scripts/submit_all_imts.sh` | all hazard results |
+| NSHM 2023 at the sites | `nshm2023_run/fetch_exact_site_nshm.py` | comparison values |
+| Window statistics | `Results/scripts/run_mean_variance_analysis.py`, `mean_variance_analysis.py` | Tables 3, 6, 7 |
+| Rate variability (bin-pooling fix) | `Results/analysis_2026-11_300km/fix_mfd_statistics.py` | Table 2, Figs 5–6 |
+| Gridded share, fault-only comparison | `Results/post_exam_2026-09/A_offfault_contribution/hazard_level/gridded_share_hazard_level.py`, `Results/analysis_2026-11_300km/abs_ln_table4.py` | Table 4 |
+| M ≥ 6.5 comparison | `Results/window_rework_2026-12_M6p5/` (windows, USGS disaggregation), `Results/analysis_2026-12_M6p5/compare_M6p5.py` | Table 5 |
+| Fault-patch rupture statistics | `src/aggregate_patch_stats.py` (cluster) | Fig 3 |
+| Pallett Creek recurrence | `Results/post_exam_2026-09/E_bullseye/pallett_creek_recurrence.py` | Pallett Creek numbers |
+| Figures | `Results/scripts/run_all_plots.sh`, `plot_*.py`, `Results/_logs_2026-11_300km/run_plot_suite.sh` | Figs 2–14, supplement |
+
+On the cluster, set `RSQSIM_WORK_DIR`, `RSQSIM_PROJECT_DIR`, and `RSQSIM_MAIL_USER` (SLURM e-mail) before submitting.
 
 ## 🔬 Scientific Background
 
@@ -313,9 +351,6 @@ event_id,site_lat,site_lon,magnitude,distance_km,pga,sa_0.2s,sa_1.0s
 ## 🧪 Testing
 
 ```bash
-# Run unit tests (when implemented)
-pytest tests/
-
 # Test memory management
 python src/memory_manager.py
 
@@ -342,7 +377,7 @@ If you use this code in your research, please cite:
   author = {Victor Olawoyin},
   title = {RSQSim Monte Carlo Probabilistic Seismic Hazard Assessment},
   year = {2025},
-  url = {https://github.com/vikkybass/rsqsim_mc_psha}
+  url = {https://github.com/vikkybass/rsqsim-mc-psha}
 }
 ```
 
@@ -359,9 +394,11 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ## 📧 Contact
 
-Victor - Boston College, Earth and Environmental Sciences
+**Victor T. Olawoyin** · PhD Candidate, Earth and Environmental Sciences, Boston College (Weston Observatory)
 
-Project Link: [https://github.com/vikkybass/rsqsim_mc_psha](https://github.com/vikkybass/rsqsim_mc_psha)
+[LinkedIn](https://www.linkedin.com/in/victor-olawoyin-87b164a0/) · [GitHub](https://github.com/vikkybass)
+
+Project Link: [https://github.com/vikkybass/rsqsim-mc-psha](https://github.com/vikkybass/rsqsim-mc-psha)
 
 ---
 
