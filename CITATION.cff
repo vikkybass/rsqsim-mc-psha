@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "rsqsim-mc-psha: physics-based probabilistic seismic hazard analysis from RSQSim earthquake catalogs"
+version: 1.0.0
+date-released: 2026-12-07
+license: MIT
+repository-code: "https://github.com/vikkybass/rsqsim-mc-psha"
+authors:
+  - family-names: Olawoyin
+    given-names: Victor T.
+    affiliation: "Weston Observatory, Department of Earth and Environmental Sciences, Boston College"
+abstract: >-
+  Code, site-level summary results, and a reproduction notebook for a probabilistic seismic
+  hazard analysis of Los Angeles and San Francisco computed from the RSQSim earthquake
+  catalog of Milner et al. (2021) by exceedance counting in fourteen 51,002-yr windows, and
+  compared with the 2023 U.S. National Seismic Hazard Model. Released with the manuscript
+  submitted to the Bulletin of the Seismological Society of America.
+keywords:
+  - probabilistic seismic hazard analysis
+  - RSQSim
+  - earthquake simulator
+  - NSHM 2023
+  - Los Angeles
+  - San Francisco
