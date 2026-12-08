@@ -1,73 +1,26 @@
 #!/usr/bin/env python3
 """
-Magnitude-Frequency Distribution (MFD) Analysis  —  CORRECTED VERSION (v2)
-Runs on cluster to read RSQSim window catalogs and compute MFD
+Magnitude-frequency distributions (MFDs) of the RSQSim catalog inside each study area.
 
-Similar to Niroula et al. 2025 Figure 4
+Reads the "mfd" window catalogs (ruptures with M >= 5.0 whose hypocenter lies inside the
+study-area polygon, analysis/step1_windows/build_windows.py --selection mfd) and writes:
+    mfd_overall_{region}_{mode}.csv       incremental and cumulative annual rates
+    mfd_statistics_{region}_{mode}.csv    window-to-window mean and standard deviation of the
+                                          incremental and cumulative rate in each 0.1-M bin
+    mfd_summary_{region}_{mode}.csv       summary numbers
+    catalog_events_{region}_{mode}.parquet (or .csv.gz)  the events with their window_id
 
-WHAT CHANGED vs. the previous version (2026-07-02 fix)
--------------------------------------------------------
-1. PARTIAL-WINDOW DETECTION IS NOW DURATION-BASED, NOT EVENT-COUNT-BASED.
-   The old script flagged a window as "partial" only if it contained fewer
-   than MIN_WINDOW_EVENTS (1,000) events. The trailing ~14-kyr remainder of
-   the 714.5-kyr catalog contains tens of thousands of events, so it passed
-   that filter and was normalised by the full 50-kyr window duration —
-   deflating its rates by ~3.5x and contaminating the per-window statistics
-   (this is the same partial-15th-window contamination already fixed on the
-   hazard side by batch_rerun_sequential.py with max_windows=14).
-   Now each window's observed time span (max - min of the occurrence-time
-   column) is compared against the nominal window duration; windows spanning
-   less than MIN_SPAN_FRACTION (default 0.90) of it are excluded from BOTH
-   the per-window statistics AND the sequential overall MFD.
+Rates
+    Sequential windows tile the catalog. Their events are pooled and divided by
+    n_windows x window_duration. Random windows overlap, so the MFD is computed for each
+    window (divided by window_duration) and averaged over windows.
+    A window whose event-time span covers less than MIN_SPAN_FRACTION of window_duration is
+    reported as partial and excluded. With 14 x 51,002.42 yr windows none should be.
 
-2. SEQUENTIAL OVERALL MFD IS POOLED OVER COMPLETE WINDOWS ONLY and divided
-   by (n_complete x window_duration), e.g. 14 x 50,000 = 700,000 yr — the
-   same "14 complete windows, tail excluded" convention used everywhere
-   else in the dissertation analysis. (The old version pooled all windows,
-   including the tail, and divided by CATALOG_DURATION = 715,000 yr.)
-
-3. WINDOW DURATION IS A COMMAND-LINE ARGUMENT (--window_duration, default
-   50000 yr to match the dissertation's 50-kyr analysis; the old file was
-   hard-wired to 200,000 yr / the windows5 folder).
-
-Output files and columns are IDENTICAL to the previous version, so the
-local plot_mfd.py works unchanged.
-
-Usage (dissertation 50-kyr analysis):
-    python compute_mfd.py --region los_angeles   --mode sequential
-    python compute_mfd.py --region los_angeles   --mode random
-    python compute_mfd.py --region san_francisco --mode sequential
-    python compute_mfd.py --region san_francisco --mode random
-
-    # other window lengths, e.g. the 200-kyr sensitivity runs:
-    python compute_mfd.py --region los_angeles --mode sequential \
-        --window_duration 200000 \
-        --data_dir /scratch/olawoyiv/rsqsim_data/data/Catalog_4983/windows5 \
-        --output_dir /home/olawoyiv/rsqsim_mc/mfd_results_200kyr
-
-Output:
-    - mfd_overall_{region}_{mode}.csv      (MFD for all/mean windows)
-    - mfd_statistics_{region}_{mode}.csv   (per-window variability)
-    - catalog_events_{region}_{mode}.parquet
-    - mfd_summary_{region}_{mode}.csv
-
-NORMALIZATION NOTES
--------------------
-Sequential mode
-    Complete windows are non-overlapping. Pooling them and dividing by
-    (n_complete_windows x window_duration) gives unbiased annual rates
-    with the incomplete tail excluded.
-
-Random mode
-    Windows are drawn by sampling overlapping intervals, so the same
-    physical event can appear in multiple window CSVs. Pooling all
-    windows and dividing by the catalog duration over-counts events.
-
-    FIX (unchanged from previous version): for random mode we compute the
-    MFD for each complete window individually (dividing by window_duration
-    per window) and then take the mean across windows. This is
-    statistically equivalent to the sequential approach and produces
-    unbiased annual rates.
+Usage (light enough to run on a laptop):
+    python scripts/compute_mfd.py --region los_angeles   --mode sequential
+    python scripts/compute_mfd.py --region san_francisco --mode sequential
+    (and --mode random; defaults read $RSQSIM_WORK/windows/mfd and write $RSQSIM_WORK/mfd_results)
 """
 
 import argparse
@@ -90,9 +43,8 @@ logger = logging.getLogger(__name__)
 # CONFIGURATION
 # ============================================================================
 
-# 5.0 to 9.4 in 0.1 increments. The M5.0 floor is what the 2026-08-13 cluster run
-# actually used (its outputs start at bin centre 5.05); this local copy had
-# drifted back to 6.0 and would silently truncate Figures 1.4-1.6 if rerun.
+# Bin edges 5.0 to 9.4 in 0.1 increments. M 5.0 is the minimum magnitude of both
+# the window catalogs and the NSHM 2023 rates they are compared with.
 MAG_BINS = np.arange(5.0, 9.5, 0.1)
 
 COL_EVENT_ID  = 'Event ID'
@@ -105,6 +57,9 @@ COL_N_ELEM    = 'Number of Participating Elements'
 COL_HYP_LAT   = 'Hypocenter Latitude'
 COL_HYP_LON   = 'Hypocenter Longitude'
 COL_HYP_DEP   = 'Hypocenter Depth (km)'
+
+import os
+_WORK = Path(os.environ.get('RSQSIM_WORK', Path(__file__).resolve().parents[1] / 'work'))
 
 # Default nominal window duration (years). Overridable with --window_duration.
 # 714,033.8-yr catalog / 14 non-overlapping windows.
@@ -239,7 +194,7 @@ def load_all_windows(window_dir: Path, region: str, mode: str,
 def compute_mfd_from_catalog(catalog: pd.DataFrame,
                              duration: float,
                              mag_bins: np.ndarray = MAG_BINS,
-                             min_mag: float = 6.5,
+                             min_mag: float = 5.0,
                              verbose: bool = True) -> pd.DataFrame:
     """
     Compute incremental and cumulative MFD from a single catalog.
@@ -319,7 +274,7 @@ def compute_overall_mfd(complete_windows: List[pd.DataFrame],
         return compute_mfd_from_catalog(
             pooled,
             duration=total_duration,
-            min_mag=6.5,
+            min_mag=MAG_BINS[0],
         )
 
     # -- Random mode --------------------------------------------------------
@@ -331,7 +286,7 @@ def compute_overall_mfd(complete_windows: List[pd.DataFrame],
     rate_frames = []
     for i, w_df in enumerate(complete_windows):
         mfd_w = compute_mfd_from_catalog(w_df, duration=window_duration,
-                                         min_mag=6.5, verbose=False)
+                                         min_mag=MAG_BINS[0], verbose=False)
         rate_frames.append(
             mfd_w.set_index('magnitude_bin_center')[['annual_rate', 'count']]
               .rename(columns={'annual_rate': f'rate_{i}', 'count': f'count_{i}'})
@@ -377,38 +332,32 @@ def compute_overall_mfd(complete_windows: List[pd.DataFrame],
 def compute_mfd_statistics_by_window(complete_windows: List[pd.DataFrame],
                                      window_duration: float) -> pd.DataFrame:
     """
-    Compute MFD for each complete window to quantify temporal variability.
-    Each window is normalised by window_duration. Partial windows never
-    reach this function.
+    Window-to-window statistics of the incremental and cumulative annual rates,
+    one row per 0.1-magnitude bin. Each window is normalised by window_duration.
+    Partial windows never reach this function.
     """
     logger.info(f"\nComputing MFD statistics across {len(complete_windows)} complete windows")
-
-    mfd_list = []
-    for i, window_df in enumerate(complete_windows):
-        mfd_window = compute_mfd_from_catalog(window_df, duration=window_duration,
-                                              min_mag=6.5, verbose=False)
-        mfd_window['window_id'] = i
-        mfd_list.append(mfd_window)
-
-    mfd_all_windows = pd.concat(mfd_list, ignore_index=True)
-
+    edges = np.round(MAG_BINS, 2)
+    inc = np.array([np.histogram(w[COL_MAG], bins=edges)[0] for w in complete_windows]) / window_duration
+    cum = inc[:, ::-1].cumsum(axis=1)[:, ::-1]          # rate of M >= bin minimum
     stats_list = []
-    for mag_bin in MAG_BINS[:-1]:
-        bin_data = mfd_all_windows[
-            np.abs(mfd_all_windows['magnitude_bin_center'] - mag_bin) < 0.06
-        ]
-        if len(bin_data) > 0:
-            stats_list.append({
-                'magnitude_bin_center':  mag_bin,
-                'mean_annual_rate':      bin_data['annual_rate'].mean(),
-                'std_annual_rate':       bin_data['annual_rate'].std(),
-                'median_annual_rate':    bin_data['annual_rate'].median(),
-                'min_annual_rate':       bin_data['annual_rate'].min(),
-                'max_annual_rate':       bin_data['annual_rate'].max(),
-                'n_windows_with_events': len(bin_data),
-                'total_complete_windows': len(complete_windows),
-            })
-
+    for i in range(len(edges) - 1):
+        n_with = int((inc[:, i] > 0).sum())
+        if n_with == 0:
+            continue
+        stats_list.append({
+            'magnitude_bin_center':     round((edges[i] + edges[i + 1]) / 2, 2),
+            'mean_annual_rate':         inc[:, i].mean(),
+            'std_annual_rate':          inc[:, i].std(ddof=1),
+            'median_annual_rate':       float(np.median(inc[:, i])),
+            'min_annual_rate':          inc[:, i].min(),
+            'max_annual_rate':          inc[:, i].max(),
+            'n_windows_with_events':    n_with,
+            'total_complete_windows':   len(complete_windows),
+            'mean_ruptures_per_window': inc[:, i].mean() * window_duration,
+            'mean_cumulative_rate':     cum[:, i].mean(),
+            'std_cumulative_rate':      cum[:, i].std(ddof=1),
+        })
     stats_df = pd.DataFrame(stats_list)
     logger.info(f"   Computed statistics for {len(stats_df)} magnitude bins")
     return stats_df
@@ -604,17 +553,17 @@ Examples (dissertation 50-kyr analysis):
                         help='Window mode (default: sequential)')
     parser.add_argument('--window_duration', type=float, default=DEFAULT_WINDOW_DURATION,
                         help='Nominal window duration in years '
-                             f'(default: {DEFAULT_WINDOW_DURATION:,} for the 50-kyr analysis)')
+                             f'(default: {DEFAULT_WINDOW_DURATION:,})')
     parser.add_argument('--min_span_fraction', type=float, default=MIN_SPAN_FRACTION,
                         help='Window counts as complete only if its event-time span '
                              'covers at least this fraction of the nominal duration '
                              f'(default: {MIN_SPAN_FRACTION})')
     parser.add_argument('--data_dir', type=str,
-                        default='/scratch/olawoyiv/rsqsim_data/data/Catalog_4983/windows',
+                        default=str(_WORK / 'windows' / 'mfd'),
                         help='Base directory containing region folders '
-                             '(default: the 50-kyr windows directory)')
+                             '(default: $RSQSIM_WORK/windows/mfd)')
     parser.add_argument('--output_dir', type=str,
-                        default='/home/olawoyiv/rsqsim_mc/mfd_results_50kyr',
+                        default=str(_WORK / 'mfd_results'),
                         help='Output directory for MFD results')
 
     args = parser.parse_args()

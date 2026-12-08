@@ -121,43 +121,29 @@ pip install --break-system-packages -r requirements.txt
 
 ```text
 rsqsim-mc-psha/
-│
-├── src/                              # Core source code
-│   ├── gm_simulator_main.py          # Main simulation orchestrator
-│   ├── gmpe_adapter.py               # PyGMM interface wrapper
-│   ├── gmpe_calculator.py            # GMPE calculation engine
-│   ├── unified_gmpe.py               # NSHM 2023 ensemble implementation
-│   ├── rupture_geometry.py           # Finite-rupture distance calculations
-│   ├── scenario_builder.py           # Earthquake scenario construction
-│   ├── new_Ran.py                    # RSQSim catalog reader
-│   ├── memory_manager.py             # Memory monitoring & optimization
-│   └── spatial_indexing.py           # KD-tree spatial queries
-│
-├── scripts/                          # Execution scripts
-│   ├── run_mc.py                     # Monte Carlo orchestrator
-│   ├── run_on_cluster.sh             # SLURM batch job template
-│   └── submit_parallel_windows.sh    # Parallel job submission
-│
-├── configs/                          # Configuration files
-│   ├── config.py                     # Base configuration
-│   └── los_angeles_config.py         # LA-specific regional config
-│
-├── notebooks/                        # Analysis notebooks
-│   ├── Regional_Time_window.ipynb    # Catalog filtering
-│   └── time_window_selector.py       # Window generation utilities
-│
-├── data/                             # Data directory (not in git)
-│   ├── windows/                      # Time-windowed subcatalogs
-│   └── output/                       # Ground motion results
-│
-├── tests/                            # Test package (pytest suite in progress)
-│
-├── docs/images/                      # README figures
-│
-├── requirements.txt                  # Python dependencies
-├── setup.py                          # Package installation
-├── .gitignore                        # Git ignore rules
-└── README.md                         # This file
+├── src/                     Hazard calculation (runs on the cluster)
+│   ├── gm_simulator_main.py     window-by-window exceedance counting
+│   ├── gmpe_adapter.py          per-rupture inputs to the ground motion models
+│   ├── gmpe_calculator.py       NGA-West2 ensemble (pygmm)
+│   ├── unified_gmpe.py          NSHM 2023 ensemble weights and sigma
+│   ├── openquake_adapter.py     optional OpenQuake GMPE backend
+│   ├── rupture_geometry.py      finite-rupture distances from RSQSim fault patches
+│   ├── scenario_builder.py      earthquake scenario construction
+│   ├── new_Ran.py               random sampling of ground-motion residuals
+│   ├── memory_manager.py        memory monitoring for large jobs
+│   └── aggregate_patch_stats.py fault-patch rupture statistics (Figure 3)
+├── scripts/                 Cluster drivers (SLURM) and the MFD calculation
+├── configs/                 Study areas, hazard-site grids, ground motion model settings
+├── analysis/                Everything before and after the cluster run, in order
+│   ├── paths.py                 one working directory ($RSQSIM_WORK) for all steps
+│   ├── step1_windows/           window catalogs from the RSQSim catalog
+│   ├── step2_hazard_statistics/ window mean, variance, CoV at every site
+│   ├── step3_nshm2023/          NSHM 2023 hazard at the same sites (USGS web service)
+│   ├── step4_comparisons/       Tables 4 and 5, deaggregation, Pallett Creek
+│   └── step5_figures/           all figures
+├── reproduce/               Notebook that rebuilds Tables 1–7 from small summary files
+├── utility_files/coefficients/  GMPE coefficient tables
+└── docs/images/             README figure
 ```
 
 ## 🔧 Configuration
@@ -193,74 +179,61 @@ def load_config(mode="sequential"):
 
 ## 📖 Usage
 
-### 1. Prepare Time Windows
-
-Filter RSQSim catalog into time windows for Monte Carlo sampling:
+Set one working directory for all data and outputs and put the RSQSim catalog files in it:
 
 ```bash
-# Using the notebook
-jupyter notebook notebooks/Regional_Time_window.ipynb
+export RSQSIM_WORK=/path/to/work
+# $RSQSIM_WORK/rsqsim/: catalog.csv, geometry.flt, catalog.eList, catalog.pList, catalog.dList
 ```
 
-### 2. Single Window Analysis
-
-Run analysis on a single time window:
+### 1. Build the window catalogs
 
 ```bash
-python scripts/run_mc.py los_angeles sequential \
-    --pattern "window_0.csv" \
-    --cores 16
+python analysis/step1_windows/build_windows.py --selection hazard   # ruptures within 300 km of a site
+python analysis/step1_windows/build_windows.py --selection mfd      # ruptures nucleating in the WGCEP polygon
 ```
 
-### 3. Parallel Multi-Window Analysis
+Copy `$RSQSIM_WORK/windows/hazard/<region>/<mode>/` to the windows directory that
+`configs/<region>_config.py` names on the cluster.
 
-Submit multiple windows in parallel on HPC:
-
-```bash
-# Submit all windows with default settings
-./scripts/submit_parallel_windows.sh los_angeles sequential
-
-# Custom parallel configuration
-./scripts/submit_parallel_windows.sh los_angeles sequential \
-    --parallel 10 \
-    --cores 32 \
-    --memory 64GB \
-    --time 24:00:00
-```
-
-### 4. Monitor Progress
+### 2. Run the hazard calculation on the cluster
 
 ```bash
-# Check SLURM queue
+export RSQSIM_MAIL_USER=you@example.edu        # SLURM notifications (optional)
+./scripts/submit_all_imts.sh los_angeles sequential
+./scripts/resubmit_failed.sh los_angeles sequential --imt SA0P2 --queue long --dry-run
 squeue -u $USER
-
-# Check individual job output
-tail -f /scratch/$USER/rsqsim_jobs/los_angeles/sequential/*.out
 ```
+
+Each window is one job. Copy the results back to `$RSQSIM_WORK/raw_hazard_data/<region>/<region>_<pga|SA0.2|SA1.0>/<mode>/`.
+
+### 3. Analyse
+
+Steps 2 to 5 in `analysis/` run on a laptop. `reproduce/reproduce_paper.ipynb` lists every
+command in order.
 
 ## 📄 Reproducing the BSSA manuscript
 
-`paper_analysis/` holds every script behind the numbers, tables, and figures of the BSSA manuscript
-(*Physics-Based Probabilistic Seismic Hazard Analysis Using RSQSim Synthetic Catalogs: Comparison with
-the USGS National Seismic Hazard Model 2023 for Los Angeles and San Francisco*). It mirrors the
-local project layout, so the scripts find their data through relative paths (`Results/...`,
-`nshm2023_run/...`). Data, windows, and outputs are not in the repository.
+`reproduce/reproduce_paper.ipynb` rebuilds Tables 1–7 of the manuscript (*Physics-Based
+Probabilistic Seismic Hazard Analysis Using RSQSim Synthetic Catalogs: Comparison with the USGS
+National Seismic Hazard Model 2023 for Los Angeles and San Francisco*) in a few seconds from the
+summary files in `reproduce/data/`, and checks every value against the printed paper. It also
+lists the full pipeline, step by step.
 
-| Step | Script(s) | Paper item |
+To check a full rerun, run the pipeline, then `python reproduce/collect_summary_data.py`, then the
+notebook.
+
+| Step | Script | Paper item |
 |---|---|---|
-| Polygon windows (rate comparison) | `Results/window_rework_2026-08/repartition_windows.py` | Figs 4–6, Table 2 |
-| 300-km windows + per-rupture mechanism | `Results/window_rework_2026-11_300km/build_300km_windows.py` (see its README) | all hazard results, Table 1 |
-| Cluster hazard run | `src/gm_simulator_main.py`, `src/gmpe_adapter.py`, `scripts/submit_all_imts.sh` | all hazard results |
-| NSHM 2023 at the sites | `nshm2023_run/fetch_exact_site_nshm.py` | comparison values |
-| Window statistics | `Results/scripts/run_mean_variance_analysis.py`, `mean_variance_analysis.py` | Tables 3, 6, 7 |
-| Rate variability (bin-pooling fix) | `Results/analysis_2026-11_300km/fix_mfd_statistics.py` | Table 2, Figs 5–6 |
-| Gridded share, fault-only comparison | `Results/post_exam_2026-09/A_offfault_contribution/hazard_level/gridded_share_hazard_level.py`, `Results/analysis_2026-11_300km/abs_ln_table4.py` | Table 4 |
-| M ≥ 6.5 comparison | `Results/window_rework_2026-12_M6p5/` (windows, USGS disaggregation), `Results/analysis_2026-12_M6p5/compare_M6p5.py` | Table 5 |
-| Fault-patch rupture statistics | `src/aggregate_patch_stats.py` (cluster) | Fig 3 |
-| Pallett Creek recurrence | `Results/post_exam_2026-09/E_bullseye/pallett_creek_recurrence.py` | Pallett Creek numbers |
-| Figures | `Results/scripts/run_all_plots.sh`, `plot_*.py`, `Results/_logs_2026-11_300km/run_plot_suite.sh` | Figs 2–14, supplement |
-
-On the cluster, set `RSQSIM_WORK_DIR`, `RSQSIM_PROJECT_DIR`, and `RSQSIM_MAIL_USER` (SLURM e-mail) before submitting.
+| 1 | `analysis/step1_windows/build_windows.py` (`hazard`, `hazard_M6p5`, `mfd`) | Table 1, all inputs |
+| 2a | `scripts/submit_all_imts.sh` → `src/gm_simulator_main.py` (cluster) | all hazard results |
+| 2b | `scripts/compute_mfd.py` | Table 2, Figures 4–6 |
+| 2c | `analysis/step2_hazard_statistics/run_mean_variance_analysis.py --all` | Tables 3, 6, 7 |
+| 3 | `analysis/step3_nshm2023/fetch_site_hazard.py` | NSHM 2023 comparison values |
+| 4a–c | `analysis/step4_comparisons/gridded_share.py`, `fetch_fault_disagg.py`, `fault_M6p5_hazard.py` | Tables 4, 5 |
+| 4d–e | `analysis/step4_comparisons/offfault_comparison.py`, `M6p5_comparison.py` | Tables 4, 5 |
+| 4f–g | `analysis/step4_comparisons/deaggregation_by_magnitude.py`, `pallett_creek_recurrence.py` | Discussion |
+| 5 | `analysis/step5_figures/run_plot_suite.sh`, `plot_mfd.py`, `plot_study_area.py`; `src/aggregate_patch_stats.py` (Figure 3) | Figures |
 
 ## 🔬 Scientific Background
 
@@ -294,68 +267,18 @@ Finite-rupture distance calculations include:
 
 ## ⚡ Performance Optimization
 
-### Spatial Indexing
-
-- KD-tree implementation for O(log N) event queries
-- ~100× speedup vs. naive distance calculations
-- Handles catalogs with 100k+ events efficiently
-
-### Memory Management
-
-- Automatic memory monitoring with psutil
-- Adaptive batch processing for large site grids
-- Memory cleanup between processing batches
-- Configurable memory limits per job
-
-### Parallel Processing
-
-- Window-level parallelization for independent analysis
-- Site-level parallelization within windows
-- Scales to 100+ concurrent jobs on HPC clusters
+- Window-level parallelization: one SLURM job per window, 100+ concurrent jobs
+- Site-level parallelization within a window
+- Per-rupture distance pre-filter before the exact rupture-distance calculation
+- Memory monitoring with psutil and adaptive batch processing
 
 ## 📊 Output Files
 
-### Ground Motion Results
+The cluster run writes, for each window, the ground motion at three return periods at every site:
 
 ```text
-output/
-└── {region}/
-    └── {mode}/
-        ├── window_0_results.csv       # Per-event ground motions
-        ├── window_0_summary.json      # Statistical summary
-        └── visualizations/
-            ├── maps/                   # Spatial hazard maps
-            ├── plots/                  # Hazard curves, spectra
-            └── gis/                    # GIS-compatible outputs
-```
-
-### File Formats
-
-**results.csv**: Per-event ground motions
-
-```csv
-event_id,site_lat,site_lon,magnitude,distance_km,pga,sa_0.2s,sa_1.0s
-```
-
-**summary.json**: Statistical aggregations
-
-```json
-{
-  "total_events": 50000,
-  "magnitude_range": [5.0, 7.8],
-  "mean_pga": 0.15,
-  "percentiles": {...}
-}
-```
-
-## 🧪 Testing
-
-```bash
-# Test memory management
-python src/memory_manager.py
-
-# Test spatial indexing
-python src/spatial_indexing.py
+<output_dir>/visualizations/gis/hazard_results_for_gis_window_NNNN.csv
+    Longitude, Latitude, GM at 2.0% in 50yr (g), GM at 5.0% in 50yr (g), GM at 10.0% in 50yr (g)
 ```
 
 ## 🤝 Contributing
